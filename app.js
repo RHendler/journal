@@ -1,0 +1,1045 @@
+/* Journal - app logic. Notes, tags and photos live in IndexedDB on this device. */
+(function () {
+  'use strict';
+  const C = window.JournalCore;
+  const DB = window.JournalDB;
+  const $ = (sel, el) => (el || document).querySelector(sel);
+  const view = $('#view');
+
+  const svg = (body, extra) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"' + (extra || '') + '>' + body + '</svg>';
+  const ICON = {
+    tag: svg('<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>'),
+    import: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M12 18v-6M9 15l3 3 3-3"/>'),
+    download: svg('<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>'),
+    restore: svg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>'),
+    close: svg('<path d="M18 6 6 18M6 6l12 12"/>'),
+    closeSmall: svg('<path d="M17 7 7 17M7 7l10 10"/>', ' width="14" height="14"'),
+    left: svg('<path d="m15 18-6-6 6-6"/>'),
+    right: svg('<path d="m9 18 6-6-6-6"/>'),
+    edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
+    trash: svg('<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>'),
+  };
+
+  // Tiny element builder.
+  function h(tag, attrs) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      for (const k of Object.keys(attrs)) {
+        const v = attrs[k];
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'html') el.innerHTML = v;
+        else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+        else if (v === true) el.setAttribute(k, '');
+        else el.setAttribute(k, v);
+      }
+    }
+    for (let i = 2; i < arguments.length; i++) append(el, arguments[i]);
+    return el;
+  }
+  function append(el, kid) {
+    if (kid === null || kid === undefined || kid === false) return;
+    if (Array.isArray(kid)) { kid.forEach(k => append(el, k)); return; }
+    el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  function iconBtn(icon, label, onClick, extraClass) {
+    return h('button', { class: 'icon-btn' + (extraClass ? ' ' + extraClass : ''), type: 'button', 'aria-label': label, title: label, html: ICON[icon], onclick: onClick });
+  }
+  const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+
+  // ---------- State ----------
+  const state = {
+    entries: [],
+    tags: [],
+    filterTag: null, // tag id, '__untagged' or null
+    query: '',
+    searchOpen: false,
+    listScroll: 0,
+    editor: null,
+  };
+  let currentRoute = null;
+  let prevRoute = null;
+
+  const tagMap = () => new Map(state.tags.map(t => [t.id, t]));
+  const sortTags = () => state.tags.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  const cleanTagName = name => String(name || '').trim().replace(/^#+/, '').replace(/\s+/g, ' ');
+  const findTag = name => {
+    const n = cleanTagName(name).toLowerCase();
+    return state.tags.find(t => t.name.toLowerCase() === n);
+  };
+  function tagCounts() {
+    const m = new Map();
+    state.entries.forEach(e => (e.tags || []).forEach(id => m.set(id, (m.get(id) || 0) + 1)));
+    return m;
+  }
+  async function ensureTag(name, preferredId) {
+    const clean = cleanTagName(name);
+    if (!clean) throw new Error('Empty tag name');
+    const found = findTag(clean);
+    if (found) return found;
+    const id = preferredId && !state.tags.some(t => t.id === preferredId) ? preferredId : C.uid();
+    const t = { id, name: clean, createdAt: Date.now() };
+    await DB.write({ puts: [['tags', t]] });
+    state.tags.push(t);
+    sortTags();
+    return t;
+  }
+
+  async function getMeta(key) {
+    try { const r = await DB.get('meta', key); return r ? r.value : null; } catch (e) { return null; }
+  }
+  const setMeta = (key, value) => DB.write({ puts: [['meta', { key, value }]] });
+
+  let persistAsked = false;
+  function requestPersist() {
+    if (persistAsked || !navigator.storage || !navigator.storage.persist) return;
+    persistAsked = true;
+    navigator.storage.persist().catch(() => {});
+  }
+
+  // ---------- Small UI pieces ----------
+  let toastTimer = null;
+  function toast(msg, ms) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), ms || 2600);
+  }
+
+  // Dialog: resolves true / the typed text, or false when cancelled.
+  function ask(opts) {
+    const o = Object.assign({ message: '', ok: 'OK', cancel: 'Cancel', danger: false, input: null }, opts);
+    return new Promise(resolve => {
+      const field = o.input ? h('input', { type: 'text', placeholder: o.input.placeholder || '', dir: 'auto', autocomplete: 'off', 'aria-label': o.title }) : null;
+      if (field) field.value = o.input.value || '';
+      const okBtn = h('button', { class: 'btn ' + (o.danger ? 'danger' : 'primary'), type: 'submit' }, o.ok);
+      const cancelBtn = o.cancel ? h('button', { class: 'btn', type: 'button' }, o.cancel) : null;
+      const form = h('form', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': o.title },
+        h('h3', null, o.title), o.message ? h('p', null, o.message) : null, field,
+        h('div', { class: 'btn-row' }, cancelBtn, okBtn));
+      const wrap = h('div', { class: 'modal-wrap' }, form);
+      const done = val => { wrap.remove(); resolve(val); };
+      form.addEventListener('submit', ev => { ev.preventDefault(); done(field ? field.value.trim() : true); });
+      if (cancelBtn) cancelBtn.addEventListener('click', () => done(false));
+      wrap.addEventListener('click', ev => { if (ev.target === wrap && cancelBtn) done(false); });
+      document.body.append(wrap);
+      setTimeout(() => (field || okBtn).focus(), 30);
+    });
+  }
+
+  function progress(title) {
+    const label = h('p', null, '');
+    const fill = h('div', { class: 'bar-fill' });
+    const wrap = h('div', { class: 'modal-wrap' },
+      h('div', { class: 'modal', role: 'alertdialog', 'aria-busy': 'true', 'aria-label': title },
+        h('h3', null, title), label, h('div', { class: 'bar-track' }, fill)));
+    document.body.append(wrap);
+    return {
+      set(text, frac) {
+        label.textContent = text;
+        if (frac !== undefined) fill.style.width = Math.round(Math.max(0, Math.min(1, frac)) * 100) + '%';
+      },
+      close() { wrap.remove(); },
+    };
+  }
+
+  // ---------- Photos ----------
+  const MAX_SIDE = 1600;
+  const THUMB_SIDE = 360;
+  const urlCache = new Map();
+
+  async function photoURL(id, kind) {
+    const key = id + (kind === 'full' ? ':f' : ':t');
+    if (urlCache.has(key)) return urlCache.get(key);
+    const rec = await DB.get('photos', id);
+    if (!rec) return '';
+    const url = URL.createObjectURL(kind === 'full' ? rec.blob : (rec.thumb || rec.blob));
+    urlCache.set(key, url);
+    return url;
+  }
+  function fillImg(img, id, kind) {
+    photoURL(id, kind).then(u => { if (u) img.src = u; }).catch(() => {});
+  }
+  function revokePhoto(id) {
+    [':f', ':t'].forEach(s => {
+      const u = urlCache.get(id + s);
+      if (u) { URL.revokeObjectURL(u); urlCache.delete(id + s); }
+    });
+  }
+  function loadViaImg(blob) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not read this image')); };
+      img.src = url;
+    });
+  }
+  async function toJpeg(src, maxSide, quality) {
+    const sw = src.width || src.naturalWidth;
+    const sh = src.height || src.naturalHeight;
+    const scale = Math.min(1, maxSide / Math.max(sw, sh));
+    const w = Math.max(1, Math.round(sw * scale));
+    const hh = Math.max(1, Math.round(sh * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = hh;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, hh);
+    ctx.drawImage(src, 0, 0, w, hh);
+    const blob = await new Promise((resolve, reject) =>
+      canvas.toBlob(b => (b ? resolve(b) : reject(new Error('Could not save this image'))), 'image/jpeg', quality));
+    return { blob, w, h: hh };
+  }
+  // Shrinks a photo to at most 1600 px (plus a small thumbnail) so the journal stays light.
+  async function makePhotoRecord(blob, entryId, name) {
+    let src = null;
+    try {
+      try {
+        src = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+      } catch (e) {
+        src = await loadViaImg(blob);
+      }
+      const full = await toJpeg(src, MAX_SIDE, 0.85);
+      const thumb = await toJpeg(src, THUMB_SIDE, 0.78);
+      return { id: C.uid(), entryId, blob: full.blob, thumb: thumb.blob, w: full.w, h: full.h, name: name || '' };
+    } catch (e) {
+      console.warn('Photo skipped', name, e);
+      return null;
+    } finally {
+      if (src && src.close) src.close();
+    }
+  }
+
+  // ---------- Navigation ----------
+  function goBack(fallback) {
+    if (prevRoute !== null) history.back();
+    else location.replace(fallback || '#/');
+  }
+
+  function setChrome(o) {
+    const opts = Object.assign({ title: 'Journal', back: false, search: false, menu: false, filter: false, fab: false }, o);
+    $('#viewTitle').textContent = opts.title;
+    $('#backBtn').hidden = !opts.back;
+    $('#bar').classList.toggle('has-back', opts.back);
+    $('#searchBtn').hidden = !opts.search;
+    $('#menuBtn').hidden = !opts.menu;
+    $('#searchRow').hidden = !(opts.search && state.searchOpen);
+    $('#tagFilter').hidden = true;
+    if (opts.filter) renderTagFilter();
+    $('#fab').hidden = !opts.fab;
+    document.title = opts.title === 'Journal' ? 'Journal' : opts.title + ' · Journal';
+  }
+
+  function closeOverlays() {
+    document.querySelectorAll('.backdrop, .viewer').forEach(el => el.remove());
+  }
+
+  async function route() {
+    const hash = location.hash.replace(/^#/, '') || '/';
+    const parts = hash.split('/').filter(Boolean);
+    const name = parts[0] || 'list';
+    if (state.editor && name !== 'new' && name !== 'edit') await leaveEditor();
+    if (currentRoute === '/' || currentRoute === '/menu') {
+      if (name !== 'list' && name !== 'menu') state.listScroll = window.scrollY;
+    }
+    closeOverlays();
+    prevRoute = currentRoute;
+    currentRoute = hash;
+    switch (name) {
+      case 'entry': return showDetail(parts[1]);
+      case 'photo': return showViewer(parts[1], parseInt(parts[2], 10) || 0);
+      case 'new': return showEditor(null);
+      case 'edit': return showEditor(parts[1]);
+      case 'tags': return showTags();
+      case 'menu': showList(); return showMenu();
+      default: return showList();
+    }
+  }
+
+  // ---------- List ----------
+  function visibleEntries() {
+    const q = state.query.trim().toLowerCase();
+    const tm = tagMap();
+    return state.entries.filter(e => {
+      const tags = e.tags || [];
+      if (state.filterTag === '__untagged' && tags.length) return false;
+      if (state.filterTag && state.filterTag !== '__untagged' && !tags.includes(state.filterTag)) return false;
+      if (q) {
+        const hay = ((e.title || '') + '\n' + (e.text || '') + '\n' + tags.map(id => (tm.get(id) || {}).name || '').join(' ')).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }).sort((a, b) => b.ts - a.ts);
+  }
+
+  function renderTagFilter() {
+    const nav = $('#tagFilter');
+    nav.replaceChildren();
+    if (!state.entries.length || !state.tags.length) { nav.hidden = true; return; }
+    nav.hidden = false;
+    const counts = tagCounts();
+    const chip = (label, value, n) => h('button', {
+      class: 'chip' + (state.filterTag === value ? ' active' : ''), type: 'button', 'aria-pressed': String(state.filterTag === value),
+      onclick: () => { state.filterTag = (value === null || state.filterTag === value) ? null : value; state.listScroll = 0; showList(); },
+    }, label, h('span', { class: 'n' }, String(n)));
+    nav.append(chip('All', null, state.entries.length));
+    state.tags.forEach(t => nav.append(chip(t.name, t.id, counts.get(t.id) || 0)));
+    const untagged = state.entries.filter(e => !(e.tags || []).length).length;
+    if (untagged) nav.append(chip('Untagged', '__untagged', untagged));
+    const active = nav.querySelector('.chip.active');
+    if (active && active.scrollIntoView) active.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
+
+  function emptyState() {
+    return h('div', { class: 'empty' },
+      h('h2', null, 'Your journal is empty'),
+      h('p', null, 'Tap + to write your first note, or bring in your old journal from Daybook.'),
+      h('div', { class: 'btn-row', style: 'justify-content:center' },
+        h('button', { class: 'btn primary', type: 'button', id: 'emptyImport', onclick: () => $('#importInput').click() }, 'Import from Daybook')));
+  }
+
+  function card(e, tm) {
+    const tags = (e.tags || []).map(id => tm.get(id)).filter(Boolean);
+    const open = () => { location.hash = '#/entry/' + e.id; };
+    const el = h('article', {
+      class: 'card', role: 'button', tabindex: '0', 'data-id': e.id,
+      onclick: open, onkeydown: ev => { if (ev.key === 'Enter') open(); },
+    },
+      h('div', { class: 'card-meta' }, h('span', null, C.formatTime(e.ts)), tags.map(t => h('span', { class: 'tag' }, t.name))),
+      e.title ? h('div', { class: 'card-title', dir: 'auto' }, e.title) : null,
+      e.text ? h('div', { class: 'card-text', dir: 'auto' }, e.text.length > 600 ? e.text.slice(0, 600) + '…' : e.text) : null);
+    const ph = e.photos || [];
+    if (ph.length) {
+      const thumbs = h('div', { class: 'thumbs' });
+      ph.slice(0, 4).forEach((pid, i) => {
+        if (i === 3 && ph.length > 4) { thumbs.append(h('div', { class: 'more' }, '+' + (ph.length - 3))); return; }
+        const img = h('img', { alt: '', loading: 'lazy', decoding: 'async' });
+        fillImg(img, pid, 'thumb');
+        thumbs.append(img);
+      });
+      el.append(thumbs);
+    }
+    return el;
+  }
+
+  function showList() {
+    setChrome({ title: 'Journal', search: true, menu: true, filter: true, fab: true });
+    view.replaceChildren();
+    if (!state.entries.length) { view.append(emptyState()); return; }
+    const items = visibleEntries();
+    const tm = tagMap();
+    if (state.filterTag || state.query.trim()) {
+      let what = plural(items.length, 'note');
+      if (state.filterTag === '__untagged') what += ' without tags';
+      else if (state.filterTag && tm.get(state.filterTag)) what += ' tagged “' + tm.get(state.filterTag).name + '”';
+      if (state.query.trim()) what += ' matching “' + state.query.trim() + '”';
+      view.append(h('p', { class: 'summary' }, what));
+    }
+    if (!items.length) {
+      view.append(h('div', { class: 'empty' }, h('p', null, 'No notes match.')));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    let lastDay = null;
+    items.forEach(e => {
+      const dk = C.dayKey(e.ts);
+      if (dk !== lastDay) { frag.append(h('h2', { class: 'day' }, C.formatDay(e.ts))); lastDay = dk; }
+      frag.append(card(e, tm));
+    });
+    view.append(frag);
+    const y = state.listScroll || 0;
+    requestAnimationFrame(() => window.scrollTo(0, y));
+  }
+
+  // ---------- Detail ----------
+  function showDetail(id) {
+    const e = state.entries.find(x => x.id === id);
+    if (!e) { location.replace('#/'); return; }
+    setChrome({ title: 'Note', back: true });
+    const tm = tagMap();
+    const tags = (e.tags || []).map(t => tm.get(t)).filter(Boolean);
+    const photos = e.photos || [];
+    const photoWrap = h('div', { class: 'detail-photos' });
+    photos.forEach((pid, i) => {
+      const img = h('img', { alt: 'Photo ' + (i + 1), decoding: 'async' });
+      fillImg(img, pid, 'full');
+      photoWrap.append(h('button', { type: 'button', 'aria-label': 'Open photo ' + (i + 1), onclick: () => { location.hash = '#/photo/' + e.id + '/' + i; } }, img));
+    });
+    view.replaceChildren(h('article', { class: 'detail' },
+      h('div', { class: 'detail-date' }, C.formatLongDate(e.ts)),
+      e.title ? h('h2', { dir: 'auto' }, e.title) : null,
+      tags.length ? h('div', { class: 'chips' }, tags.map(t => h('button', {
+        class: 'chip selected', type: 'button',
+        onclick: () => { state.filterTag = t.id; state.listScroll = 0; goBack('#/'); },
+      }, t.name))) : null,
+      e.text ? h('div', { class: 'detail-text', dir: 'auto' }, e.text) : null,
+      photos.length ? photoWrap : null,
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn primary', type: 'button', id: 'editBtn', onclick: () => { location.hash = '#/edit/' + e.id; } }, 'Edit'),
+        h('button', { class: 'btn danger', type: 'button', id: 'deleteBtn', onclick: () => deleteEntry(e) }, 'Delete'))));
+    window.scrollTo(0, 0);
+  }
+
+  async function deleteEntry(e) {
+    const n = (e.photos || []).length;
+    const ok = await ask({
+      title: 'Delete this note?',
+      message: 'The note' + (n ? ' and its ' + plural(n, 'photo') : '') + ' will be removed from this phone. This can’t be undone.',
+      ok: 'Delete', danger: true,
+    });
+    if (!ok) return;
+    await DB.write({ dels: [['entries', e.id]].concat((e.photos || []).map(p => ['photos', p])) });
+    state.entries = state.entries.filter(x => x.id !== e.id);
+    (e.photos || []).forEach(revokePhoto);
+    toast('Note deleted');
+    goBack('#/');
+  }
+
+  function showViewer(entryId, idx) {
+    const e = state.entries.find(x => x.id === entryId);
+    if (!e || !(e.photos || []).length) { location.replace('#/'); return; }
+    showDetail(entryId);
+    const n = e.photos.length;
+    const i = Math.max(0, Math.min(idx, n - 1));
+    const img = h('img', { alt: 'Photo ' + (i + 1) + ' of ' + n });
+    fillImg(img, e.photos[i], 'full');
+    const go = j => location.replace('#/photo/' + e.id + '/' + j);
+    const wrap = h('div', { class: 'viewer', role: 'dialog', 'aria-label': 'Photo' }, img,
+      iconBtn('close', 'Close photo', () => goBack('#/entry/' + e.id), 'close'),
+      i > 0 ? iconBtn('left', 'Previous photo', () => go(i - 1), 'prev') : null,
+      i < n - 1 ? iconBtn('right', 'Next photo', () => go(i + 1), 'next') : null,
+      n > 1 ? h('div', { class: 'count' }, (i + 1) + ' / ' + n) : null);
+    let x0 = null;
+    wrap.addEventListener('touchstart', ev => { x0 = ev.touches[0].clientX; }, { passive: true });
+    wrap.addEventListener('touchend', ev => {
+      if (x0 === null) return;
+      const dx = ev.changedTouches[0].clientX - x0;
+      x0 = null;
+      if (dx < -50 && i < n - 1) go(i + 1);
+      else if (dx > 50 && i > 0) go(i - 1);
+    });
+    document.body.append(wrap);
+  }
+
+  // ---------- Editor ----------
+  const DRAFT_KEY = 'journal-draft';
+  function saveDraft(ed) {
+    if (!ed || !ed.fields || ed.saved || ed.discarded) return;
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({
+        routeId: ed.routeId, date: ed.fields.date.value, title: ed.fields.title.value,
+        text: ed.fields.text.value, tags: ed.tags, at: Date.now(),
+      }));
+    } catch (e) { /* storage full or blocked: drafts are a bonus */ }
+  }
+  function loadDraft(routeId) {
+    try {
+      const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+      return d && d.routeId === routeId ? d : null;
+    } catch (e) { return null; }
+  }
+  function clearDraft(routeId) {
+    try { if (loadDraft(routeId)) localStorage.removeItem(DRAFT_KEY); } catch (e) { /* ignore */ }
+  }
+
+  function editorSnapshot(ed) {
+    return JSON.stringify([ed.fields.date.value, ed.fields.title.value, ed.fields.text.value, ed.tags, ed.photos, ed.added.length]);
+  }
+  const isDirty = ed => !!ed.fields && editorSnapshot(ed) !== ed.initial;
+
+  function autoGrow(t) {
+    t.style.height = 'auto';
+    t.style.height = Math.max(t.scrollHeight + 2, window.innerHeight * 0.42) + 'px';
+  }
+
+  function showEditor(id) {
+    const existing = id ? state.entries.find(x => x.id === id) : null;
+    if (id && !existing) { location.replace('#/'); return; }
+    const ed = {
+      routeId: id || 'new',
+      id: existing ? existing.id : null,
+      tags: existing ? (existing.tags || []).slice() : (state.filterTag && state.filterTag !== '__untagged' ? [state.filterTag] : []),
+      photos: existing ? (existing.photos || []).slice() : [],
+      removed: [],
+      added: [],
+      busy: 0,
+      pending: Promise.resolve(),
+      saved: false,
+      discarded: false,
+      saving: false,
+    };
+    state.editor = ed;
+    setChrome({ title: existing ? 'Edit note' : 'New note', back: true });
+
+    const date = h('input', { type: 'datetime-local', id: 'edDate', required: true, 'aria-label': 'Date and time' });
+    date.value = C.tsToLocalInput(existing ? existing.ts : Date.now());
+    const title = h('input', { class: 'title-input', id: 'edTitle', type: 'text', placeholder: 'Title (optional)', dir: 'auto', autocomplete: 'off', enterkeyhint: 'next', 'aria-label': 'Title' });
+    title.value = existing ? existing.title || '' : '';
+    const text = h('textarea', { id: 'edText', placeholder: 'Write here…', dir: 'auto', 'aria-label': 'Note' });
+    text.value = existing ? existing.text || '' : '';
+    ed.fields = { date, title, text };
+
+    // Tags
+    const selected = h('div', { class: 'chips', id: 'edTags' });
+    const tagInput = h('input', { class: 'tag-input', id: 'edTagInput', type: 'text', placeholder: 'Type a new or existing tag', dir: 'auto', autocomplete: 'off', enterkeyhint: 'done', 'aria-label': 'Tag' });
+    const suggest = h('div', { class: 'chips suggest', id: 'edTagSuggest' });
+    function renderTagsUI() {
+      const tm = tagMap();
+      selected.replaceChildren();
+      ed.tags.map(tid => tm.get(tid)).filter(Boolean).forEach(t => {
+        const b = h('button', {
+          class: 'chip selected', type: 'button', 'aria-label': 'Remove tag ' + t.name,
+          onclick: () => { ed.tags = ed.tags.filter(x => x !== t.id); changed(); renderTagsUI(); },
+        }, t.name);
+        b.append(h('span', { class: 'x', html: ICON.closeSmall }));
+        selected.append(b);
+      });
+      if (!ed.tags.length) selected.append(h('span', { class: 'hint' }, 'No tags on this note'));
+      const q = cleanTagName(tagInput.value).toLowerCase();
+      const avail = state.tags.filter(t => !ed.tags.includes(t.id) && (!q || t.name.toLowerCase().includes(q)));
+      suggest.replaceChildren();
+      if (q && !findTag(q)) {
+        suggest.append(h('button', { class: 'chip create', type: 'button', onclick: () => addTag(tagInput.value) }, '+ Create “' + cleanTagName(tagInput.value) + '”'));
+      }
+      avail.forEach(t => suggest.append(h('button', {
+        class: 'chip', type: 'button',
+        onclick: () => { ed.tags.push(t.id); tagInput.value = ''; changed(); renderTagsUI(); },
+      }, t.name)));
+    }
+    async function addTag(raw) {
+      const name = cleanTagName(raw);
+      if (!name) return;
+      try {
+        const t = await ensureTag(name);
+        if (!ed.tags.includes(t.id)) ed.tags.push(t.id);
+        tagInput.value = '';
+        changed();
+        renderTagsUI();
+      } catch (e) { toast('Could not add tag: ' + (e.message || e)); }
+    }
+    tagInput.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') { ev.preventDefault(); addTag(tagInput.value); }
+    });
+    tagInput.addEventListener('input', () => {
+      if (tagInput.value.includes(',')) {
+        const parts = tagInput.value.split(',');
+        tagInput.value = parts.pop();
+        parts.forEach(p => addTag(p));
+      }
+      renderTagsUI();
+    });
+
+    // Photos
+    const grid = h('div', { class: 'photo-grid', id: 'edPhotos' });
+    const photoInput = h('input', { type: 'file', id: 'edPhotoInput', accept: 'image/*', multiple: true, hidden: true });
+    function tile(img, onRemove, label) {
+      return h('div', { class: 'ph' }, img, h('button', { class: 'rm', type: 'button', 'aria-label': label, html: ICON.closeSmall, onclick: onRemove }));
+    }
+    function renderPhotosUI() {
+      grid.replaceChildren();
+      ed.photos.forEach((pid, i) => {
+        const img = h('img', { alt: '' });
+        fillImg(img, pid, 'thumb');
+        grid.append(tile(img, () => { ed.photos = ed.photos.filter(x => x !== pid); ed.removed.push(pid); changed(); renderPhotosUI(); }, 'Remove photo ' + (i + 1)));
+      });
+      ed.added.forEach(a => {
+        grid.append(tile(h('img', { alt: '', src: a.url }), () => {
+          ed.added = ed.added.filter(x => x !== a);
+          URL.revokeObjectURL(a.url);
+          changed();
+          renderPhotosUI();
+        }, 'Remove new photo'));
+      });
+      for (let i = 0; i < ed.busy; i++) grid.append(h('div', { class: 'ph' }, h('div', { class: 'hint', style: 'display:grid;place-items:center;height:100%' }, 'Adding…')));
+    }
+    photoInput.addEventListener('change', () => {
+      const files = Array.from(photoInput.files || []);
+      photoInput.value = '';
+      if (!files.length) return;
+      ed.busy += files.length;
+      renderPhotosUI();
+      ed.pending = ed.pending.then(async () => {
+        for (const f of files) {
+          const rec = await makePhotoRecord(f, null, f.name);
+          ed.busy -= 1;
+          if (rec) ed.added.push({ rec, url: URL.createObjectURL(rec.thumb) });
+          else toast('Could not read ' + (f.name || 'a photo'));
+          if (state.editor === ed) { changed(); renderPhotosUI(); }
+        }
+      });
+    });
+
+    function changed() {
+      clearTimeout(ed.draftTimer);
+      ed.draftTimer = setTimeout(() => saveDraft(ed), 600);
+    }
+
+    title.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); text.focus(); } });
+    [date, title, text].forEach(el => el.addEventListener('input', changed));
+    text.addEventListener('input', () => autoGrow(text));
+
+    const form = h('form', { class: 'editor', id: 'editor', novalidate: true, onsubmit: ev => { ev.preventDefault(); commitEditor(); } },
+      h('div', null, h('div', { class: 'field-label' }, 'Date & time'), date),
+      title,
+      text,
+      h('section', null,
+        h('div', { class: 'field-label' }, 'Tags'),
+        selected,
+        h('div', { class: 'tag-entry' }, tagInput, h('button', { class: 'btn', type: 'button', id: 'edTagAdd', onclick: () => addTag(tagInput.value) }, 'Add')),
+        suggest),
+      h('section', null,
+        h('div', { class: 'field-label' }, 'Photos'),
+        grid,
+        h('button', { class: 'btn add-photo', type: 'button', id: 'edAddPhoto', onclick: () => photoInput.click() }, 'Add photos'),
+        photoInput),
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn', type: 'button', id: 'edCancel', onclick: cancelEditor }, 'Cancel'),
+        h('button', { class: 'btn primary', type: 'submit', id: 'edSave' }, 'Save')));
+
+    ed.initial = editorSnapshot(ed);
+    const draft = loadDraft(ed.routeId);
+    if (draft && (!existing || draft.at > (existing.updatedAt || 0))) {
+      if (draft.date) date.value = draft.date;
+      title.value = draft.title || '';
+      text.value = draft.text || '';
+      const tm = tagMap();
+      ed.tags = (draft.tags || []).filter(t => tm.has(t));
+      setTimeout(() => toast('Unsaved text restored'), 300);
+    }
+    renderTagsUI();
+    renderPhotosUI();
+    view.replaceChildren(form);
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => {
+      autoGrow(text);
+      if (!existing && !draft) text.focus({ preventScroll: true });
+    });
+  }
+
+  async function saveEditor(ed) {
+    await ed.pending;
+    const prev = ed.id ? state.entries.find(x => x.id === ed.id) : null;
+    const ts = C.localInputToTs(ed.fields.date.value) || (prev ? prev.ts : Date.now());
+    const title = ed.fields.title.value.trim();
+    const text = ed.fields.text.value.replace(/\s+$/, '');
+    if (!title && !text.trim() && !ed.photos.length && !ed.added.length) return 'empty';
+    const id = ed.id || C.uid();
+    const now = Date.now();
+    const added = ed.added.map(a => Object.assign({}, a.rec, { entryId: id }));
+    const tm = tagMap();
+    const entry = Object.assign({}, prev || {}, {
+      id, ts, title, text,
+      tags: ed.tags.filter(t => tm.has(t)),
+      photos: ed.photos.concat(added.map(r => r.id)),
+      createdAt: prev ? prev.createdAt : now,
+      updatedAt: now,
+      source: prev ? (prev.source || 'app') : 'app',
+    });
+    await DB.write({
+      puts: [['entries', entry]].concat(added.map(r => ['photos', r])),
+      dels: ed.removed.map(pid => ['photos', pid]),
+    });
+    ed.removed.forEach(revokePhoto);
+    ed.added.forEach(a => URL.revokeObjectURL(a.url));
+    const i = state.entries.findIndex(x => x.id === id);
+    if (i >= 0) state.entries[i] = entry; else state.entries.push(entry);
+    ed.saved = true;
+    clearTimeout(ed.draftTimer);
+    clearDraft(ed.routeId);
+    requestPersist();
+    return id;
+  }
+
+  async function commitEditor() {
+    const ed = state.editor;
+    if (!ed || ed.saving) return;
+    ed.saving = true;
+    try {
+      const res = await saveEditor(ed);
+      if (res === 'empty') { ed.saving = false; toast('Write something first'); return; }
+      state.editor = null;
+      toast('Saved');
+      goBack('#/entry/' + res);
+    } catch (e) {
+      ed.saving = false;
+      toast('Could not save: ' + (e.message || e), 5000);
+    }
+  }
+
+  async function cancelEditor() {
+    const ed = state.editor;
+    if (ed && isDirty(ed)) {
+      const ok = await ask({ title: 'Discard changes?', message: 'What you changed in this note will be lost.', ok: 'Discard', cancel: 'Keep editing', danger: true });
+      if (!ok) return;
+    }
+    if (ed) {
+      ed.discarded = true;
+      clearTimeout(ed.draftTimer);
+      ed.added.forEach(a => URL.revokeObjectURL(a.url));
+      clearDraft(ed.routeId);
+    }
+    state.editor = null;
+    goBack(ed && ed.id ? '#/entry/' + ed.id : '#/');
+  }
+
+  // Leaving the editor with the back button keeps what was written.
+  async function leaveEditor() {
+    const ed = state.editor;
+    state.editor = null;
+    if (!ed || ed.saved || ed.discarded) return;
+    if (!isDirty(ed)) {
+      clearTimeout(ed.draftTimer);
+      clearDraft(ed.routeId);
+      ed.added.forEach(a => URL.revokeObjectURL(a.url));
+      return;
+    }
+    try {
+      const res = await saveEditor(ed);
+      if (res !== 'empty') toast('Saved');
+      else clearDraft(ed.routeId);
+    } catch (e) {
+      saveDraft(ed);
+      toast('Could not save: ' + (e.message || e), 5000);
+    }
+  }
+
+  // ---------- Tags page ----------
+  function showTags() {
+    setChrome({ title: 'Tags', back: true });
+    const counts = tagCounts();
+    const input = h('input', { class: 'tag-input', id: 'newTagInput', type: 'text', placeholder: 'New tag name', dir: 'auto', autocomplete: 'off', enterkeyhint: 'done', 'aria-label': 'New tag name' });
+    const add = async () => {
+      const name = cleanTagName(input.value);
+      if (!name) return;
+      const exists = findTag(name);
+      if (exists) { toast('“' + exists.name + '” already exists'); return; }
+      await ensureTag(name);
+      toast('Tag “' + name + '” added');
+      showTags();
+      setTimeout(() => { const i = $('#newTagInput'); if (i) i.focus(); }, 30);
+    };
+    input.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); add(); } });
+    const list = h('div', { id: 'tagList' });
+    state.tags.forEach(t => {
+      const n = counts.get(t.id) || 0;
+      list.append(h('div', { class: 'tag-row' },
+        h('button', { class: 'name', type: 'button', dir: 'auto', onclick: () => { state.filterTag = t.id; state.listScroll = 0; goBack('#/'); } }, t.name),
+        h('span', { class: 'count' }, plural(n, 'note')),
+        iconBtn('edit', 'Rename ' + t.name, () => renameTag(t)),
+        iconBtn('trash', 'Delete ' + t.name, () => deleteTag(t))));
+    });
+    view.replaceChildren(h('div', { style: 'padding-top:14px' },
+      h('div', { class: 'tag-entry', style: 'margin-top:0' }, input, h('button', { class: 'btn primary', type: 'button', id: 'newTagAdd', onclick: add }, 'Add')),
+      state.tags.length ? list : h('p', { class: 'hint', style: 'margin-top:16px' }, 'No tags yet. Create them here, or while writing a note.')));
+    window.scrollTo(0, 0);
+  }
+
+  async function renameTag(t) {
+    const name = await ask({ title: 'Rename tag', input: { value: t.name, placeholder: 'Tag name' }, ok: 'Rename' });
+    if (!name) return;
+    const clean = cleanTagName(name);
+    if (!clean || clean === t.name) return;
+    const other = findTag(clean);
+    if (other && other.id !== t.id) {
+      const ok = await ask({ title: 'Merge tags?', message: '“' + other.name + '” already exists. Move all notes tagged “' + t.name + '” to “' + other.name + '”?', ok: 'Merge' });
+      if (!ok) return;
+      const changedEntries = [];
+      state.entries.forEach(e => {
+        if ((e.tags || []).includes(t.id)) {
+          const tags = e.tags.filter(x => x !== t.id);
+          if (!tags.includes(other.id)) tags.push(other.id);
+          changedEntries.push(Object.assign({}, e, { tags, updatedAt: Date.now() }));
+        }
+      });
+      await DB.write({ puts: changedEntries.map(e => ['entries', e]), dels: [['tags', t.id]] });
+      changedEntries.forEach(ne => { const i = state.entries.findIndex(x => x.id === ne.id); state.entries[i] = ne; });
+      state.tags = state.tags.filter(x => x.id !== t.id);
+      if (state.filterTag === t.id) state.filterTag = other.id;
+      toast('Merged into “' + other.name + '”');
+    } else {
+      const nt = Object.assign({}, t, { name: clean });
+      await DB.write({ puts: [['tags', nt]] });
+      state.tags = state.tags.map(x => (x.id === t.id ? nt : x));
+      sortTags();
+      toast('Renamed to “' + clean + '”');
+    }
+    showTags();
+  }
+
+  async function deleteTag(t) {
+    const n = tagCounts().get(t.id) || 0;
+    const ok = await ask({
+      title: 'Delete tag “' + t.name + '”?',
+      message: n ? 'It will be removed from ' + plural(n, 'note') + '. The notes themselves stay.' : 'No notes use this tag.',
+      ok: 'Delete', danger: true,
+    });
+    if (!ok) return;
+    const changedEntries = state.entries.filter(e => (e.tags || []).includes(t.id))
+      .map(e => Object.assign({}, e, { tags: e.tags.filter(x => x !== t.id), updatedAt: Date.now() }));
+    await DB.write({ puts: changedEntries.map(e => ['entries', e]), dels: [['tags', t.id]] });
+    changedEntries.forEach(ne => { const i = state.entries.findIndex(x => x.id === ne.id); state.entries[i] = ne; });
+    state.tags = state.tags.filter(x => x.id !== t.id);
+    if (state.filterTag === t.id) state.filterTag = null;
+    toast('Tag deleted');
+    showTags();
+  }
+
+  // ---------- Menu ----------
+  async function showMenu() {
+    const nPhotos = state.entries.reduce((n, e) => n + (e.photos || []).length, 0);
+    const lastBackup = await getMeta('lastBackup');
+    if (location.hash !== '#/menu') return;
+    const close = () => goBack('#/');
+    const item = (icon, label, id, fn) => {
+      const b = h('button', { class: 'item', type: 'button', id, html: ICON[icon] });
+      b.append(h('span', null, label));
+      b.addEventListener('click', fn);
+      return b;
+    };
+    const info = plural(state.entries.length, 'note') + ' · ' + plural(nPhotos, 'photo') + ' · stored only on this phone\n' +
+      (lastBackup ? 'Last backup: ' + new Date(lastBackup).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : 'No backup yet');
+    const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-label': 'Menu' },
+      h('div', { class: 'grip' }),
+      item('import', 'Import from Daybook', 'menuImport', () => { $('#importInput').click(); close(); }),
+      item('tag', 'Manage tags', 'menuTags', () => { location.replace('#/tags'); }),
+      item('download', 'Back up journal', 'menuBackup', () => { close(); backup(); }),
+      item('restore', 'Restore from backup', 'menuRestore', () => { $('#restoreInput').click(); close(); }),
+      h('div', { class: 'info', style: 'white-space:pre-line' }, info));
+    const bd = h('div', { class: 'backdrop' }, sheet);
+    bd.addEventListener('click', ev => { if (ev.target === bd) close(); });
+    document.body.append(bd);
+  }
+
+  // ---------- Import from Daybook ----------
+  async function importDaybook(file) {
+    const p = progress('Importing from Daybook');
+    try {
+      p.set('Opening ' + file.name + '…', 0.02);
+      let csvText;
+      let zip = null;
+      if (/\.csv$/i.test(file.name) || file.type === 'text/csv') {
+        csvText = await file.text();
+      } else {
+        zip = await JSZip.loadAsync(file);
+        const files = Object.values(zip.files).filter(f => !f.dir);
+        const csvFile = files.find(f => /(^|\/)entries\.csv$/i.test(f.name)) || files.find(f => /\.csv$/i.test(f.name));
+        if (!csvFile) {
+          if (zip.file('journal.json')) throw new Error('This is a journal backup. Use “Restore from backup” in the menu instead.');
+          throw new Error('There is no entries.csv in this zip, so it doesn’t look like a Daybook export.');
+        }
+        csvText = await csvFile.async('string');
+      }
+      const parsed = C.daybookRowsToDrafts(C.csvToObjects(csvText));
+      const drafts = parsed.drafts;
+      if (!drafts.length) throw new Error('No notes were found in this file.');
+      const byName = new Map();
+      if (zip) Object.values(zip.files).forEach(f => { if (!f.dir) byName.set(f.name.split('/').pop().toLowerCase(), f); });
+      const known = new Set(state.entries.map(e => e.importKey).filter(Boolean));
+      let added = 0;
+      let skipped = 0;
+      let photos = 0;
+      let missing = 0;
+      for (let i = 0; i < drafts.length; i++) {
+        const d = drafts[i];
+        p.set('Note ' + (i + 1) + ' of ' + drafts.length, (i + 1) / drafts.length);
+        if (known.has(d.importKey)) { skipped++; continue; }
+        const id = C.uid();
+        const tagIds = [];
+        for (const name of d.tags) {
+          if (cleanTagName(name)) tagIds.push((await ensureTag(name)).id);
+        }
+        const recs = [];
+        for (const name of d.images) {
+          const f = byName.get(name.split('/').pop().toLowerCase());
+          if (!f) { missing++; continue; }
+          const rec = await makePhotoRecord(await f.async('blob'), id, name);
+          if (rec) recs.push(rec); else missing++;
+        }
+        const now = Date.now();
+        const entry = {
+          id, ts: d.ts, title: d.title, text: d.text, tags: Array.from(new Set(tagIds)), photos: recs.map(r => r.id),
+          createdAt: now, updatedAt: now, source: 'daybook', importKey: d.importKey,
+        };
+        await DB.write({ puts: [['entries', entry]].concat(recs.map(r => ['photos', r])) });
+        state.entries.push(entry);
+        known.add(d.importKey);
+        added++;
+        photos += recs.length;
+      }
+      p.close();
+      requestPersist();
+      state.filterTag = null;
+      state.query = '';
+      state.listScroll = 0;
+      if (location.hash && location.hash !== '#/' && location.hash !== '#') location.replace('#/');
+      else showList();
+      const lines = [];
+      lines.push(added ? 'Added ' + plural(added, 'note') + (photos ? ' with ' + plural(photos, 'photo') : '') + '.' : 'No new notes in this file.');
+      if (skipped) lines.push(plural(skipped, 'note') + ' were already in your journal, so they were skipped.');
+      if (missing) lines.push(plural(missing, 'photo') + ' couldn’t be found or read.');
+      if (parsed.problems.length) lines.push(plural(parsed.problems.length, 'row') + ' couldn’t be read.');
+      if (added && !drafts.some(d => d.tags.length)) lines.push('Daybook’s export doesn’t include tags, so these notes come in without tags. You can add tags to any note with Edit.');
+      await ask({ title: added ? 'Import finished' : 'Nothing new', message: lines.join('\n'), cancel: null });
+    } catch (e) {
+      p.close();
+      await ask({ title: 'Import didn’t work', message: e.message || String(e), cancel: null });
+    }
+  }
+
+  // ---------- Backup & restore ----------
+  function downloadBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: name, style: 'display:none' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  async function backup() {
+    const p = progress('Backing up');
+    try {
+      p.set('Collecting notes and photos…', 0.05);
+      const photos = await DB.getAll('photos');
+      const zip = new JSZip();
+      const data = {
+        app: 'journal', format: 1, exportedAt: new Date().toISOString(),
+        tags: state.tags, entries: state.entries,
+        photos: photos.map(ph => ({ id: ph.id, entryId: ph.entryId, w: ph.w, h: ph.h, name: ph.name })),
+      };
+      zip.file('journal.json', JSON.stringify(data, null, 1));
+      photos.forEach(ph => {
+        zip.file('photos/' + ph.id + '.jpg', ph.blob);
+        if (ph.thumb) zip.file('photos/' + ph.id + '-thumb.jpg', ph.thumb);
+      });
+      const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' },
+        meta => p.set('Packing… ' + Math.round(meta.percent) + '%', 0.1 + 0.9 * meta.percent / 100));
+      const name = 'journal-backup-' + C.dayKey(Date.now()) + '.zip';
+      downloadBlob(blob, name);
+      await setMeta('lastBackup', Date.now());
+      p.close();
+      toast('Saved ' + name + ' to Downloads', 4000);
+    } catch (e) {
+      p.close();
+      await ask({ title: 'Backup didn’t work', message: e.message || String(e), cancel: null });
+    }
+  }
+
+  async function restore(file) {
+    const p = progress('Restoring');
+    try {
+      p.set('Opening ' + file.name + '…', 0.02);
+      const zip = await JSZip.loadAsync(file);
+      const jf = zip.file('journal.json');
+      if (!jf) {
+        if (Object.keys(zip.files).some(n => /entries\.csv$/i.test(n))) throw new Error('This is a Daybook export. Use “Import from Daybook” in the menu instead.');
+        throw new Error('This zip isn’t a journal backup.');
+      }
+      const data = JSON.parse(await jf.async('string'));
+      if (!data || !Array.isArray(data.entries)) throw new Error('The backup file looks damaged.');
+      const idMap = new Map();
+      for (const t of data.tags || []) {
+        const local = state.tags.find(x => x.id === t.id) || findTag(t.name) || await ensureTag(t.name, t.id);
+        idMap.set(t.id, local.id);
+      }
+      const have = new Set(state.entries.map(e => e.id));
+      const meta = new Map((data.photos || []).map(ph => [ph.id, ph]));
+      const todo = data.entries.filter(e => e && e.id && !have.has(e.id));
+      const skipped = data.entries.length - todo.length;
+      let photos = 0;
+      for (let i = 0; i < todo.length; i++) {
+        const e = todo[i];
+        p.set('Note ' + (i + 1) + ' of ' + todo.length, (i + 1) / todo.length);
+        const puts = [];
+        const photoIds = [];
+        for (const pid of e.photos || []) {
+          const f = zip.file('photos/' + pid + '.jpg');
+          if (!f) continue;
+          const blob = new Blob([await f.async('arraybuffer')], { type: 'image/jpeg' });
+          const tf = zip.file('photos/' + pid + '-thumb.jpg');
+          const thumb = tf ? new Blob([await tf.async('arraybuffer')], { type: 'image/jpeg' }) : blob;
+          const m = meta.get(pid) || {};
+          puts.push(['photos', { id: pid, entryId: e.id, blob, thumb, w: m.w || 0, h: m.h || 0, name: m.name || '' }]);
+          photoIds.push(pid);
+        }
+        const entry = Object.assign({}, e, { tags: (e.tags || []).map(t => idMap.get(t)).filter(Boolean), photos: photoIds });
+        puts.push(['entries', entry]);
+        await DB.write({ puts });
+        state.entries.push(entry);
+        photos += photoIds.length;
+      }
+      p.close();
+      requestPersist();
+      state.listScroll = 0;
+      if (location.hash && location.hash !== '#/' && location.hash !== '#') location.replace('#/');
+      else showList();
+      const msg = (todo.length ? 'Restored ' + plural(todo.length, 'note') + (photos ? ' with ' + plural(photos, 'photo') : '') + '.' : 'Every note in this backup is already here.') +
+        (skipped && todo.length ? '\n' + plural(skipped, 'note') + ' were already here.' : '');
+      await ask({ title: 'Restore finished', message: msg, cancel: null });
+    } catch (e) {
+      p.close();
+      await ask({ title: 'Restore didn’t work', message: e.message || String(e), cancel: null });
+    }
+  }
+
+  // ---------- Wiring ----------
+  function bind() {
+    $('#backBtn').addEventListener('click', () => goBack('#/'));
+    $('#menuBtn').addEventListener('click', () => { location.hash = '#/menu'; });
+    $('#fab').addEventListener('click', () => { location.hash = '#/new'; });
+    $('#searchBtn').addEventListener('click', () => {
+      state.searchOpen = !state.searchOpen;
+      $('#searchRow').hidden = !state.searchOpen;
+      const input = $('#searchInput');
+      if (state.searchOpen) input.focus();
+      else {
+        input.value = '';
+        if (state.query) { state.query = ''; state.listScroll = 0; showList(); }
+      }
+    });
+    let searchTimer = null;
+    $('#searchInput').addEventListener('input', ev => {
+      clearTimeout(searchTimer);
+      const value = ev.target.value;
+      searchTimer = setTimeout(() => { state.query = value; state.listScroll = 0; showList(); }, 150);
+    });
+    $('#importInput').addEventListener('change', ev => {
+      const f = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (f) importDaybook(f);
+    });
+    $('#restoreInput').addEventListener('change', ev => {
+      const f = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (f) restore(f);
+    });
+    document.addEventListener('visibilitychange', () => { if (document.hidden && state.editor) saveDraft(state.editor); });
+    window.addEventListener('pagehide', () => { if (state.editor) saveDraft(state.editor); });
+    window.addEventListener('hashchange', route);
+  }
+
+  async function start() {
+    try {
+      const res = await Promise.all([DB.getAll('entries'), DB.getAll('tags')]);
+      state.entries = res[0];
+      state.tags = res[1];
+      sortTags();
+    } catch (e) {
+      $('#fab').hidden = true;
+      view.replaceChildren(h('div', { class: 'fatal' }, h('h2', null, 'The journal couldn’t open'), h('p', null, (e && e.message) || String(e))));
+      return;
+    }
+    bind();
+    route();
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    }
+  }
+
+  start();
+})();
