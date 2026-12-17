@@ -18,7 +18,32 @@
     right: svg('<path d="m9 18 6-6-6-6"/>'),
     edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
     trash: svg('<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>'),
+    mic: svg('<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8"/>'),
   };
+
+  // ---------- Voice typing (Chrome's speech recognition) ----------
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  const VOICE_LANGS = [['he-IL', 'עברית'], ['en-US', 'English'], ['de-DE', 'Deutsch']];
+  const VOICE_KEY = 'journal-voice-lang';
+  function getVoiceLang() {
+    try {
+      const v = localStorage.getItem(VOICE_KEY);
+      if (VOICE_LANGS.some(l => l[0] === v)) return v;
+    } catch (e) { /* ignore */ }
+    return 'he-IL';
+  }
+  function setVoiceLang(v) {
+    try { localStorage.setItem(VOICE_KEY, v); } catch (e) { /* ignore */ }
+  }
+  let voice = null; // the running dictation session, if any
+  function stopVoice() {
+    if (!voice) return;
+    const v = voice;
+    voice = null;
+    v.active = false;
+    try { v.rec.abort(); } catch (e) { /* ignore */ }
+    if (v.ui) v.ui(false);
+  }
 
   // Tiny element builder.
   function h(tag, attrs) {
@@ -58,7 +83,6 @@
     editor: null,
   };
   let currentRoute = null;
-  let prevRoute = null;
 
   const tagMap = () => new Map(state.tags.map(t => [t.id, t]));
   const sortTags = () => state.tags.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
@@ -216,9 +240,19 @@
   }
 
   // ---------- Navigation ----------
+  // In-app history: every entry records how deep it is, so Back inside the app never leaves it by accident.
+  const depth = () => (history.state && typeof history.state.depth === 'number' ? history.state.depth : 0);
+  function go(hash) {
+    history.pushState({ depth: depth() + 1 }, '', hash);
+    route();
+  }
+  function replace(hash) {
+    history.replaceState({ depth: depth() }, '', hash);
+    route();
+  }
   function goBack(fallback) {
-    if (prevRoute !== null) history.back();
-    else location.replace(fallback || '#/');
+    if (depth() > 0) history.back();
+    else replace(fallback || '#/');
   }
 
   function setChrome(o) {
@@ -248,7 +282,6 @@
       if (name !== 'list' && name !== 'menu') state.listScroll = window.scrollY;
     }
     closeOverlays();
-    prevRoute = currentRoute;
     currentRoute = hash;
     switch (name) {
       case 'entry': return showDetail(parts[1]);
@@ -305,7 +338,7 @@
 
   function card(e, tm) {
     const tags = (e.tags || []).map(id => tm.get(id)).filter(Boolean);
-    const open = () => { location.hash = '#/entry/' + e.id; };
+    const open = () => { go('#/entry/' + e.id); };
     const el = h('article', {
       class: 'card', role: 'button', tabindex: '0', 'data-id': e.id,
       onclick: open, onkeydown: ev => { if (ev.key === 'Enter') open(); },
@@ -359,7 +392,7 @@
   // ---------- Detail ----------
   function showDetail(id) {
     const e = state.entries.find(x => x.id === id);
-    if (!e) { location.replace('#/'); return; }
+    if (!e) { replace('#/'); return; }
     setChrome({ title: 'Note', back: true });
     const tm = tagMap();
     const tags = (e.tags || []).map(t => tm.get(t)).filter(Boolean);
@@ -368,7 +401,7 @@
     photos.forEach((pid, i) => {
       const img = h('img', { alt: 'Photo ' + (i + 1), decoding: 'async' });
       fillImg(img, pid, 'full');
-      photoWrap.append(h('button', { type: 'button', 'aria-label': 'Open photo ' + (i + 1), onclick: () => { location.hash = '#/photo/' + e.id + '/' + i; } }, img));
+      photoWrap.append(h('button', { type: 'button', 'aria-label': 'Open photo ' + (i + 1), onclick: () => { go('#/photo/' + e.id + '/' + i); } }, img));
     });
     view.replaceChildren(h('article', { class: 'detail' },
       h('div', { class: 'detail-date' }, C.formatLongDate(e.ts)),
@@ -380,7 +413,7 @@
       e.text ? h('div', { class: 'detail-text', dir: 'auto' }, e.text) : null,
       photos.length ? photoWrap : null,
       h('div', { class: 'btn-row' },
-        h('button', { class: 'btn primary', type: 'button', id: 'editBtn', onclick: () => { location.hash = '#/edit/' + e.id; } }, 'Edit'),
+        h('button', { class: 'btn primary', type: 'button', id: 'editBtn', onclick: () => { go('#/edit/' + e.id); } }, 'Edit'),
         h('button', { class: 'btn danger', type: 'button', id: 'deleteBtn', onclick: () => deleteEntry(e) }, 'Delete'))));
     window.scrollTo(0, 0);
   }
@@ -402,17 +435,17 @@
 
   function showViewer(entryId, idx) {
     const e = state.entries.find(x => x.id === entryId);
-    if (!e || !(e.photos || []).length) { location.replace('#/'); return; }
+    if (!e || !(e.photos || []).length) { replace('#/'); return; }
     showDetail(entryId);
     const n = e.photos.length;
     const i = Math.max(0, Math.min(idx, n - 1));
     const img = h('img', { alt: 'Photo ' + (i + 1) + ' of ' + n });
     fillImg(img, e.photos[i], 'full');
-    const go = j => location.replace('#/photo/' + e.id + '/' + j);
+    const goPhoto = j => replace('#/photo/' + e.id + '/' + j);
     const wrap = h('div', { class: 'viewer', role: 'dialog', 'aria-label': 'Photo' }, img,
       iconBtn('close', 'Close photo', () => goBack('#/entry/' + e.id), 'close'),
-      i > 0 ? iconBtn('left', 'Previous photo', () => go(i - 1), 'prev') : null,
-      i < n - 1 ? iconBtn('right', 'Next photo', () => go(i + 1), 'next') : null,
+      i > 0 ? iconBtn('left', 'Previous photo', () => goPhoto(i - 1), 'prev') : null,
+      i < n - 1 ? iconBtn('right', 'Next photo', () => goPhoto(i + 1), 'next') : null,
       n > 1 ? h('div', { class: 'count' }, (i + 1) + ' / ' + n) : null);
     let x0 = null;
     wrap.addEventListener('touchstart', ev => { x0 = ev.touches[0].clientX; }, { passive: true });
@@ -420,8 +453,8 @@
       if (x0 === null) return;
       const dx = ev.changedTouches[0].clientX - x0;
       x0 = null;
-      if (dx < -50 && i < n - 1) go(i + 1);
-      else if (dx > 50 && i > 0) go(i - 1);
+      if (dx < -50 && i < n - 1) goPhoto(i + 1);
+      else if (dx > 50 && i > 0) goPhoto(i - 1);
     });
     document.body.append(wrap);
   }
@@ -459,7 +492,7 @@
 
   function showEditor(id) {
     const existing = id ? state.entries.find(x => x.id === id) : null;
-    if (id && !existing) { location.replace('#/'); return; }
+    if (id && !existing) { replace('#/'); return; }
     const ed = {
       routeId: id || 'new',
       id: existing ? existing.id : null,
@@ -579,6 +612,88 @@
       ed.draftTimer = setTimeout(() => saveDraft(ed), 600);
     }
 
+    // Voice typing: speech goes in where the cursor was (or at the end).
+    let caret = null;
+    ['keyup', 'click', 'select', 'input'].forEach(evName => text.addEventListener(evName, () => { caret = text.selectionStart; }));
+    const micLabel = h('span', null, 'Speak');
+    const micBtn = h('button', { class: 'btn mic', type: 'button', id: 'edMic', 'aria-pressed': 'false', html: ICON.mic });
+    micBtn.append(micLabel);
+    const langBtn = h('button', { class: 'chip', type: 'button', id: 'edVoiceLang', title: 'Voice typing language' });
+    const interim = h('div', { class: 'interim', id: 'edInterim', dir: 'auto' });
+    const langName = () => (VOICE_LANGS.find(l => l[0] === getVoiceLang()) || VOICE_LANGS[0])[1];
+    langBtn.textContent = langName();
+    function insertSpoken(str) {
+      const s = String(str || '').trim();
+      if (!s) return;
+      const pos = caret === null ? text.value.length : Math.min(caret, text.value.length);
+      const before = text.value.slice(0, pos);
+      const after = text.value.slice(pos);
+      const piece = (before && !/\s$/.test(before) ? ' ' : '') + s + (after && !/^\s/.test(after) ? ' ' : '');
+      text.value = before + piece + after;
+      caret = (before + piece).length;
+      autoGrow(text);
+      changed();
+    }
+    function setListening(on) {
+      micBtn.classList.toggle('listening', on);
+      micBtn.setAttribute('aria-pressed', String(on));
+      micLabel.textContent = on ? 'Stop' : 'Speak';
+      if (!on) interim.textContent = '';
+    }
+    function startVoice() {
+      if (!Recognition || voice) return;
+      const session = { active: true, ui: setListening, rec: new Recognition() };
+      const rec = session.rec;
+      rec.lang = getVoiceLang();
+      rec.interimResults = true;
+      rec.continuous = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = ev => {
+        let pending = '';
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const r = ev.results[i];
+          if (r.isFinal) insertSpoken(r[0].transcript);
+          else pending += r[0].transcript;
+        }
+        interim.textContent = pending;
+      };
+      rec.onerror = ev => {
+        if (ev.error === 'no-speech' || ev.error === 'aborted') return;
+        session.active = false;
+        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') toast('Allow the microphone for Journal to type by voice', 4500);
+        else if (ev.error === 'network') toast('Voice typing needs an internet connection', 4500);
+        else if (ev.error === 'language-not-supported') toast('This language isn’t available for voice typing', 4500);
+        else toast('Voice typing stopped (' + ev.error + ')', 3500);
+      };
+      rec.onend = () => {
+        interim.textContent = '';
+        // Keep listening until Stop is tapped: Chrome ends each session after a pause.
+        if (session.active && voice === session && state.editor === ed) {
+          try { rec.start(); return; } catch (e) { /* fall through and stop */ }
+        }
+        if (voice === session) { voice = null; setListening(false); }
+      };
+      voice = session;
+      try {
+        rec.start();
+        setListening(true);
+      } catch (e) {
+        voice = null;
+        setListening(false);
+        toast('Voice typing couldn’t start');
+      }
+    }
+    micBtn.addEventListener('click', () => { if (voice) stopVoice(); else startVoice(); });
+    langBtn.addEventListener('click', () => {
+      const i = VOICE_LANGS.findIndex(l => l[0] === getVoiceLang());
+      setVoiceLang(VOICE_LANGS[(i + 1) % VOICE_LANGS.length][0]);
+      langBtn.textContent = langName();
+      if (voice) { stopVoice(); startVoice(); }
+    });
+    const voiceRow = Recognition
+      ? h('div', { class: 'voice-row' }, micBtn, langBtn, interim)
+      : h('p', { class: 'hint', style: 'margin:0' }, 'To type by voice, tap the microphone on your keyboard.');
+
     title.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); text.focus(); } });
     [date, title, text].forEach(el => el.addEventListener('input', changed));
     text.addEventListener('input', () => autoGrow(text));
@@ -586,6 +701,7 @@
     const form = h('form', { class: 'editor', id: 'editor', novalidate: true, onsubmit: ev => { ev.preventDefault(); commitEditor(); } },
       h('div', null, h('div', { class: 'field-label' }, 'Date & time'), date),
       title,
+      voiceRow,
       text,
       h('section', null,
         h('div', { class: 'field-label' }, 'Tags'),
@@ -658,6 +774,7 @@
   async function commitEditor() {
     const ed = state.editor;
     if (!ed || ed.saving) return;
+    stopVoice();
     ed.saving = true;
     try {
       const res = await saveEditor(ed);
@@ -673,6 +790,7 @@
 
   async function cancelEditor() {
     const ed = state.editor;
+    stopVoice();
     if (ed && isDirty(ed)) {
       const ok = await ask({ title: 'Discard changes?', message: 'What you changed in this note will be lost.', ok: 'Discard', cancel: 'Keep editing', danger: true });
       if (!ok) return;
@@ -690,6 +808,7 @@
   // Leaving the editor with the back button keeps what was written.
   async function leaveEditor() {
     const ed = state.editor;
+    stopVoice();
     state.editor = null;
     if (!ed || ed.saved || ed.discarded) return;
     if (!isDirty(ed)) {
@@ -806,7 +925,7 @@
     const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-label': 'Menu' },
       h('div', { class: 'grip' }),
       item('import', 'Import from Daybook', 'menuImport', () => { $('#importInput').click(); close(); }),
-      item('tag', 'Manage tags', 'menuTags', () => { location.replace('#/tags'); }),
+      item('tag', 'Manage tags', 'menuTags', () => { replace('#/tags'); }),
       item('download', 'Back up journal', 'menuBackup', () => { close(); backup(); }),
       item('restore', 'Restore from backup', 'menuRestore', () => { $('#restoreInput').click(); close(); }),
       h('div', { class: 'info', style: 'white-space:pre-line' }, info));
@@ -839,15 +958,36 @@
       if (!drafts.length) throw new Error('No notes were found in this file.');
       const byName = new Map();
       if (zip) Object.values(zip.files).forEach(f => { if (!f.dir) byName.set(f.name.split('/').pop().toLowerCase(), f); });
-      const known = new Set(state.entries.map(e => e.importKey).filter(Boolean));
+      const known = new Map(state.entries.filter(e => e.importKey).map(e => [e.importKey, e]));
       let added = 0;
       let skipped = 0;
+      let tagged = 0;
       let photos = 0;
       let missing = 0;
       for (let i = 0; i < drafts.length; i++) {
         const d = drafts[i];
         p.set('Note ' + (i + 1) + ' of ' + drafts.length, (i + 1) / drafts.length);
-        if (known.has(d.importKey)) { skipped++; continue; }
+        const existing = known.get(d.importKey);
+        if (existing) {
+          // Already imported: keep the note, but add any tags the file brings.
+          const ids = [];
+          for (const name of d.tags) {
+            if (cleanTagName(name)) ids.push((await ensureTag(name)).id);
+          }
+          const current = existing.tags || [];
+          const merged = Array.from(new Set(current.concat(ids)));
+          if (merged.length !== current.length) {
+            const updated = Object.assign({}, existing, { tags: merged, updatedAt: Date.now() });
+            await DB.write({ puts: [['entries', updated]] });
+            const idx = state.entries.findIndex(x => x.id === existing.id);
+            if (idx >= 0) state.entries[idx] = updated;
+            known.set(d.importKey, updated);
+            tagged++;
+          } else {
+            skipped++;
+          }
+          continue;
+        }
         const id = C.uid();
         const tagIds = [];
         for (const name of d.tags) {
@@ -867,7 +1007,7 @@
         };
         await DB.write({ puts: [['entries', entry]].concat(recs.map(r => ['photos', r])) });
         state.entries.push(entry);
-        known.add(d.importKey);
+        known.set(d.importKey, entry);
         added++;
         photos += recs.length;
       }
@@ -876,15 +1016,16 @@
       state.filterTag = null;
       state.query = '';
       state.listScroll = 0;
-      if (location.hash && location.hash !== '#/' && location.hash !== '#') location.replace('#/');
+      if (location.hash && location.hash !== '#/' && location.hash !== '#') replace('#/');
       else showList();
       const lines = [];
-      lines.push(added ? 'Added ' + plural(added, 'note') + (photos ? ' with ' + plural(photos, 'photo') : '') + '.' : 'No new notes in this file.');
-      if (skipped) lines.push(plural(skipped, 'note') + ' were already in your journal, so they were skipped.');
+      if (added || !tagged) lines.push(added ? 'Added ' + plural(added, 'note') + (photos ? ' with ' + plural(photos, 'photo') : '') + '.' : 'No new notes in this file.');
+      if (tagged) lines.push('Added tags to ' + plural(tagged, 'note') + ' that were already in your journal.');
+      if (skipped) lines.push(plural(skipped, 'note') + (skipped === 1 ? ' was' : ' were') + ' already in your journal, so ' + (skipped === 1 ? 'it was' : 'they were') + ' skipped.');
       if (missing) lines.push(plural(missing, 'photo') + ' couldn’t be found or read.');
       if (parsed.problems.length) lines.push(plural(parsed.problems.length, 'row') + ' couldn’t be read.');
       if (added && !drafts.some(d => d.tags.length)) lines.push('Daybook’s export doesn’t include tags, so these notes come in without tags. You can add tags to any note with Edit.');
-      await ask({ title: added ? 'Import finished' : 'Nothing new', message: lines.join('\n'), cancel: null });
+      await ask({ title: added || tagged ? 'Import finished' : 'Nothing new', message: lines.join('\n'), cancel: null });
     } catch (e) {
       p.close();
       await ask({ title: 'Import didn’t work', message: e.message || String(e), cancel: null });
@@ -976,7 +1117,7 @@
       p.close();
       requestPersist();
       state.listScroll = 0;
-      if (location.hash && location.hash !== '#/' && location.hash !== '#') location.replace('#/');
+      if (location.hash && location.hash !== '#/' && location.hash !== '#') replace('#/');
       else showList();
       const msg = (todo.length ? 'Restored ' + plural(todo.length, 'note') + (photos ? ' with ' + plural(photos, 'photo') : '') + '.' : 'Every note in this backup is already here.') +
         (skipped && todo.length ? '\n' + plural(skipped, 'note') + ' were already here.' : '');
@@ -990,8 +1131,8 @@
   // ---------- Wiring ----------
   function bind() {
     $('#backBtn').addEventListener('click', () => goBack('#/'));
-    $('#menuBtn').addEventListener('click', () => { location.hash = '#/menu'; });
-    $('#fab').addEventListener('click', () => { location.hash = '#/new'; });
+    $('#menuBtn').addEventListener('click', () => { go('#/menu'); });
+    $('#fab').addEventListener('click', () => { go('#/new'); });
     $('#searchBtn').addEventListener('click', () => {
       state.searchOpen = !state.searchOpen;
       $('#searchRow').hidden = !state.searchOpen;
@@ -1018,9 +1159,13 @@
       ev.target.value = '';
       if (f) restore(f);
     });
-    document.addEventListener('visibilitychange', () => { if (document.hidden && state.editor) saveDraft(state.editor); });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) return;
+      stopVoice();
+      if (state.editor) saveDraft(state.editor);
+    });
     window.addEventListener('pagehide', () => { if (state.editor) saveDraft(state.editor); });
-    window.addEventListener('hashchange', route);
+    window.addEventListener('popstate', route);
   }
 
   async function start() {
@@ -1035,6 +1180,7 @@
       return;
     }
     bind();
+    if (depth() === 0) history.replaceState({ depth: 0 }, '', location.href);
     route();
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       navigator.serviceWorker.register('sw.js').catch(() => {});

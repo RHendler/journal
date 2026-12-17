@@ -141,6 +141,13 @@
     font-size: 17px; line-height: 1.55; resize: vertical; outline: none;
   }
   .editor input:focus, .editor textarea:focus, .tag-input:focus { border-color: var(--accent); }
+  .voice-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .btn.mic { display: inline-flex; align-items: center; gap: 8px; }
+  .btn.mic svg { width: 20px; height: 20px; }
+  .btn.mic.listening { background: var(--danger); border-color: var(--danger); color: #fff; animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(179, 38, 30, 0.35); } 50% { box-shadow: 0 0 0 8px rgba(179, 38, 30, 0); } }
+  .interim { flex-basis: 100%; color: var(--muted); font-style: italic; }
+  .interim:empty { display: none; }
   .tag-entry { display: flex; gap: 8px; margin-top: 10px; }
   .tag-entry .tag-input { flex: 1; }
   .suggest { margin-top: 10px; }
