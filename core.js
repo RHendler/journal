@@ -139,13 +139,24 @@
 
   const formatTime = ts => new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
+  // Writing direction by majority of letters, so a Hebrew line that starts with an English word still reads right to left.
+  const RTL_LETTERS = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/g;
+  const LTR_LETTERS = /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]/g;
+  function textDir(s) {
+    const str = String(s || '');
+    const r = (str.match(RTL_LETTERS) || []).length;
+    const l = (str.match(LTR_LETTERS) || []).length;
+    if (r === l) return 'auto';
+    return r > l ? 'rtl' : 'ltr';
+  }
+
   function formatLongDate(ts) {
     return new Date(ts).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) + ' · ' + formatTime(ts);
   }
 
   const api = {
     parseCSV, csvToObjects, parseDaybookDate, splitImageList, splitTags, hash, normalizeText,
-    daybookRowsToDrafts, uid, dayKey, tsToLocalInput, localInputToTs, formatDay, formatTime, formatLongDate,
+    daybookRowsToDrafts, uid, dayKey, tsToLocalInput, localInputToTs, formatDay, formatTime, formatLongDate, textDir,
   };
   root.JournalCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

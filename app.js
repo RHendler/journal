@@ -339,13 +339,14 @@
   function card(e, tm) {
     const tags = (e.tags || []).map(id => tm.get(id)).filter(Boolean);
     const open = () => { go('#/entry/' + e.id); };
+    const preview = e.text ? (e.text.length > 600 ? e.text.slice(0, 600) + '…' : e.text) : '';
     const el = h('article', {
-      class: 'card', role: 'button', tabindex: '0', 'data-id': e.id,
+      class: 'card', role: 'button', tabindex: '0', 'data-id': e.id, dir: C.textDir((e.title || '') + ' ' + (e.text || '')),
       onclick: open, onkeydown: ev => { if (ev.key === 'Enter') open(); },
     },
-      h('div', { class: 'card-meta' }, h('span', null, C.formatTime(e.ts)), tags.map(t => h('span', { class: 'tag' }, t.name))),
-      e.title ? h('div', { class: 'card-title', dir: 'auto' }, e.title) : null,
-      e.text ? h('div', { class: 'card-text', dir: 'auto' }, e.text.length > 600 ? e.text.slice(0, 600) + '…' : e.text) : null);
+      h('div', { class: 'card-meta' }, h('span', null, C.formatTime(e.ts)), tags.map(t => h('span', { class: 'tag', dir: 'auto' }, t.name))),
+      e.title ? h('div', { class: 'card-title', dir: C.textDir(e.title) }, e.title) : null,
+      preview ? h('div', { class: 'card-text', dir: C.textDir(preview) }, preview) : null);
     const ph = e.photos || [];
     if (ph.length) {
       const thumbs = h('div', { class: 'thumbs' });
@@ -403,14 +404,20 @@
       fillImg(img, pid, 'full');
       photoWrap.append(h('button', { type: 'button', 'aria-label': 'Open photo ' + (i + 1), onclick: () => { go('#/photo/' + e.id + '/' + i); } }, img));
     });
-    view.replaceChildren(h('article', { class: 'detail' },
+    // Each paragraph gets its own direction, so mixed Hebrew/English notes read naturally.
+    const paras = h('div', { class: 'detail-text' });
+    (e.text || '').split('\n').forEach(line => {
+      if (!line.trim()) paras.append(h('div', { class: 'gap' }));
+      else paras.append(h('p', { dir: C.textDir(line) }, line));
+    });
+    view.replaceChildren(h('article', { class: 'detail', dir: C.textDir((e.title || '') + ' ' + (e.text || '')) },
       h('div', { class: 'detail-date' }, C.formatLongDate(e.ts)),
-      e.title ? h('h2', { dir: 'auto' }, e.title) : null,
+      e.title ? h('h2', { dir: C.textDir(e.title) }, e.title) : null,
       tags.length ? h('div', { class: 'chips' }, tags.map(t => h('button', {
         class: 'chip selected', type: 'button',
         onclick: () => { state.filterTag = t.id; state.listScroll = 0; goBack('#/'); },
       }, t.name))) : null,
-      e.text ? h('div', { class: 'detail-text', dir: 'auto' }, e.text) : null,
+      e.text ? paras : null,
       photos.length ? photoWrap : null,
       h('div', { class: 'btn-row' },
         h('button', { class: 'btn primary', type: 'button', id: 'editBtn', onclick: () => { go('#/edit/' + e.id); } }, 'Edit'),
@@ -631,6 +638,7 @@
       const piece = (before && !/\s$/.test(before) ? ' ' : '') + s + (after && !/^\s/.test(after) ? ' ' : '');
       text.value = before + piece + after;
       caret = (before + piece).length;
+      if (ed.syncDir) ed.syncDir();
       autoGrow(text);
       changed();
     }
@@ -697,6 +705,10 @@
     title.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); text.focus(); } });
     [date, title, text].forEach(el => el.addEventListener('input', changed));
     text.addEventListener('input', () => autoGrow(text));
+    // Hebrew notes are edited right to left (direction follows the note's main language).
+    const syncDir = el => el.setAttribute('dir', C.textDir(el.value));
+    [title, text].forEach(el => el.addEventListener('input', () => syncDir(el)));
+    ed.syncDir = () => { syncDir(title); syncDir(text); };
 
     const form = h('form', { class: 'editor', id: 'editor', novalidate: true, onsubmit: ev => { ev.preventDefault(); commitEditor(); } },
       h('div', null, h('div', { class: 'field-label' }, 'Date & time'), date),
@@ -729,6 +741,7 @@
     }
     renderTagsUI();
     renderPhotosUI();
+    ed.syncDir();
     view.replaceChildren(form);
     window.scrollTo(0, 0);
     requestAnimationFrame(() => {
