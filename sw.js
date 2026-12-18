@@ -1,5 +1,5 @@
 /* Journal - service worker: keeps the app files so the journal opens without internet. */
-const CACHE = 'journal-v5';
+const CACHE = 'journal-v6';
 const FILES = [
   './',
   './index.html',
@@ -8,9 +8,10 @@ const FILES = [
   './db.js',
   './jszip.min.js',
   './manifest.webmanifest',
-  './icon-192.png',
-  './icon-512.png',
-  './icon-maskable-512.png',
+  './icon-ocean-192.png',
+  './icon-ocean-512.png',
+  './icon-ocean-maskable-512.png',
+  './logo-96.png',
   './fonts/ibm-plex-sans-400.woff2',
   './fonts/ibm-plex-sans-600.woff2',
   './fonts/ibm-plex-sans-700.woff2',

@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" content="#05214f">
 <meta name="color-scheme" content="light">
 <meta name="description" content="A private journal with tags and photos. Everything is stored on this device.">
 <meta name="robots" content="noindex">
 <link rel="preload" href="fonts/ibm-plex-sans-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/ibm-plex-sans-hebrew-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" href="icon-192.png">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" type="image/png" href="icon-ocean-192.png">
+<link rel="apple-touch-icon" href="icon-ocean-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Journal">
 <title>Journal</title>
@@ -25,14 +25,21 @@
   @font-face { font-family: "IBM Plex Sans Hebrew"; font-style: normal; font-weight: 700; font-display: swap; src: url("fonts/ibm-plex-sans-hebrew-700.woff2") format("woff2"); unicode-range: U+0307-0308,U+0590-05FF,U+200C-2010,U+20AA,U+25CC,U+FB1D-FB4F; }
   :root {
     --bg: #ffffff;
-    --soft: #f4f6f5;
-    --line: #e2e7e5;
-    --text: #1c2422;
-    --muted: #5d6966;
-    --accent: #2e6b5e;
+    /* Ocean palette */
+    --deep: #05214f;
+    --deep-2: #07407a;
+    --soft: #f0f7fb;
+    --line: #d6e5ee;
+    --text: #0b2236;
+    --muted: #557087;
+    --accent: #0369a1;
+    --accent-2: #0891b2;
     --accent-ink: #ffffff;
-    --accent-soft: #e5f0ec;
-    --danger: #b3261e;
+    --accent-soft: #e0f2fe;
+    --tag-ink: #075985;
+    --sea: #0e7490;
+    --coral: #f43f5e;
+    --danger: #be123c;
     --radius: 14px;
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -52,10 +59,16 @@
   /* Top bar */
   #topbar {
     position: sticky; top: 0; z-index: 20;
-    background: #ffffff;
-    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, var(--deep) 0%, var(--deep-2) 100%);
+    color: #fff;
+    box-shadow: 0 2px 12px rgba(5, 33, 79, 0.2);
     padding-top: var(--safe-top);
   }
+  #topbar .icon-btn { color: #fff; }
+  #topbar .icon-btn:active { background: rgba(255, 255, 255, 0.14); }
+  #topbar .text-btn { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.3); color: #fff; }
+  #topbar .text-btn:active { background: rgba(255, 255, 255, 0.24); }
+  #logo { width: 32px; height: 32px; flex: none; margin-right: 10px; border-radius: 9px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25), 0 2px 6px rgba(0, 0, 0, 0.25); }
   .bar { display: flex; align-items: center; gap: 2px; height: 56px; padding: 0 6px 0 16px; max-width: 720px; margin: 0 auto; }
   .bar.has-back { padding-left: 4px; }
   .bar h1 { flex: 1; min-width: 0; margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -67,10 +80,14 @@
   .icon-btn svg { width: 24px; height: 24px; }
   .row { max-width: 720px; margin: 0 auto; }
   #searchRow { padding: 0 16px 10px; }
-  #searchInput { width: 100%; height: 42px; padding: 0 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--soft); outline: none; }
-  #searchInput:focus { border-color: var(--accent); background: #fff; }
+  #searchInput { width: 100%; height: 42px; padding: 0 14px; border: 2px solid transparent; border-radius: 12px; background: #fff; color: var(--text); outline: none; }
+  #searchInput:focus { border-color: #7dd3fc; }
   #tagFilter { display: flex; gap: 8px; overflow-x: auto; padding: 0 16px 10px; scrollbar-width: none; }
   #tagFilter::-webkit-scrollbar { display: none; }
+  #tagFilter .chip { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.28); color: #fff; }
+  #tagFilter .chip .n { color: rgba(255, 255, 255, 0.7); }
+  #tagFilter .chip.active { background: #fff; border-color: #fff; color: var(--deep); }
+  #tagFilter .chip.active .n { color: var(--muted); }
 
   /* Chips */
   .chip {
@@ -85,14 +102,14 @@
   .chip.create { border-style: dashed; color: var(--accent); }
   .chip.selected { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
   .chip .x { display: grid; place-items: center; width: 18px; height: 18px; margin-right: -4px; border-radius: 50%; }
-  .tag { display: inline-block; padding: 1px 9px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 600; line-height: 20px; }
+  .tag { display: inline-block; padding: 1px 9px; border-radius: 10px; background: var(--accent-soft); color: var(--tag-ink); font-size: 13px; font-weight: 600; line-height: 20px; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 
   main { max-width: 720px; margin: 0 auto; padding: 4px 16px calc(104px + var(--safe-bottom)); }
 
   /* Timeline */
   .summary { color: var(--muted); font-size: 14px; margin: 10px 2px 0; }
-  .day { margin: 22px 2px 8px; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .day { margin: 22px 2px 8px; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--sea); }
   .card {
     display: block; width: 100%; text-align: left;
     background: #fff; border: 1px solid var(--line); border-radius: var(--radius);
@@ -102,7 +119,7 @@
   .card-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--muted); font-size: 13px; }
   .card-title { margin: 4px 0 0; font-size: 17px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
   .card-text {
-    margin: 4px 0 0; color: #36413e; font-size: 15px; line-height: 1.45;
+    margin: 4px 0 0; color: #2a3f52; font-size: 15px; line-height: 1.45;
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
     white-space: pre-line; overflow-wrap: anywhere;
   }
@@ -116,7 +133,7 @@
 
   /* Buttons */
   .btn { height: 44px; padding: 0 18px; border-radius: 12px; border: 1px solid var(--line); background: #fff; font-weight: 600; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); border-color: transparent; color: var(--accent-ink); }
   .btn.danger { color: var(--danger); }
   .btn:disabled { opacity: 0.5; }
   .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -125,8 +142,8 @@
     position: fixed; z-index: 15;
     right: calc(18px + env(safe-area-inset-right, 0px)); bottom: calc(18px + var(--safe-bottom));
     width: 60px; height: 60px; border-radius: 18px; border: 0;
-    background: var(--accent); color: var(--accent-ink);
-    box-shadow: 0 6px 18px rgba(46, 107, 94, 0.35);
+    background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: var(--accent-ink);
+    box-shadow: 0 6px 18px rgba(3, 105, 161, 0.38);
     display: grid; place-items: center;
   }
   #fab svg { width: 28px; height: 28px; }
@@ -145,7 +162,7 @@
 
   /* Editor */
   .editor { display: flex; flex-direction: column; gap: 14px; padding-top: 14px; }
-  .field-label { font-size: 13px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+  .field-label { font-size: 13px; font-weight: 700; color: var(--sea); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
   .editor input[type="datetime-local"], .editor .title-input, .tag-input {
     width: 100%; height: 46px; padding: 0 12px; border: 1px solid var(--line); border-radius: 12px; background: #fff; outline: none;
   }
@@ -158,8 +175,8 @@
   .voice-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .btn.mic { display: inline-flex; align-items: center; gap: 8px; }
   .btn.mic svg { width: 20px; height: 20px; }
-  .btn.mic.listening { background: var(--danger); border-color: var(--danger); color: #fff; animation: pulse 1.4s ease-in-out infinite; }
-  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(179, 38, 30, 0.35); } 50% { box-shadow: 0 0 0 8px rgba(179, 38, 30, 0); } }
+  .btn.mic.listening { background: var(--coral); border-color: var(--coral); color: #fff; animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.35); } 50% { box-shadow: 0 0 0 8px rgba(244, 63, 94, 0); } }
   .interim { flex-basis: 100%; color: var(--muted); font-style: italic; }
   .interim:empty { display: none; }
   .tag-entry { display: flex; gap: 8px; margin-top: 10px; }
@@ -199,7 +216,7 @@
   #toast {
     position: fixed; left: 50%; bottom: calc(92px + var(--safe-bottom)); transform: translateX(-50%) translateY(20px);
     z-index: 60; max-width: calc(100% - 32px); padding: 10px 16px; border-radius: 12px;
-    background: #1f2a27; color: #fff; font-size: 15px; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s;
+    background: var(--deep); color: #fff; font-size: 15px; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s;
   }
   #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   .viewer { position: fixed; inset: 0; z-index: 45; background: #000; display: flex; align-items: center; justify-content: center; }
@@ -219,6 +236,7 @@
     <button class="icon-btn" id="backBtn" aria-label="Back" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
     </button>
+    <img id="logo" src="logo-96.png" alt="" width="32" height="32" hidden>
     <h1 id="viewTitle">Journal</h1>
     <button class="text-btn" id="notesBtn" type="button" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 12h16M4 19h10"/></svg>

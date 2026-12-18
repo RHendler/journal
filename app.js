@@ -256,8 +256,9 @@
   }
 
   function setChrome(o) {
-    const opts = Object.assign({ title: 'Journal', back: false, notes: false, search: false, menu: false, filter: false, fab: false }, o);
+    const opts = Object.assign({ title: 'Journal', logo: false, back: false, notes: false, search: false, menu: false, filter: false, fab: false }, o);
     $('#viewTitle').textContent = opts.title;
+    $('#logo').hidden = !opts.logo;
     $('#backBtn').hidden = !opts.back;
     $('#bar').classList.toggle('has-back', opts.back);
     $('#notesBtn').hidden = !opts.notes;
@@ -507,7 +508,7 @@
 
   // Start page: always a fresh note to write. A half-written note waits here while you look at other pages.
   function showHome() {
-    setChrome({ title: 'Journal', notes: true, menu: true });
+    setChrome({ title: 'Journal', logo: true, notes: true, menu: true });
     const c = state.composer;
     if (c && !c.ed.saved && !c.ed.discarded) {
       state.editor = c.ed;
