@@ -256,10 +256,11 @@
   }
 
   function setChrome(o) {
-    const opts = Object.assign({ title: 'Journal', back: false, search: false, menu: false, filter: false, fab: false }, o);
+    const opts = Object.assign({ title: 'Journal', back: false, notes: false, search: false, menu: false, filter: false, fab: false }, o);
     $('#viewTitle').textContent = opts.title;
     $('#backBtn').hidden = !opts.back;
     $('#bar').classList.toggle('has-back', opts.back);
+    $('#notesBtn').hidden = !opts.notes;
     $('#searchBtn').hidden = !opts.search;
     $('#menuBtn').hidden = !opts.menu;
     $('#searchRow').hidden = !(opts.search && state.searchOpen);
@@ -276,21 +277,27 @@
   async function route() {
     const hash = location.hash.replace(/^#/, '') || '/';
     const parts = hash.split('/').filter(Boolean);
-    const name = parts[0] || 'list';
-    if (state.editor && name !== 'new' && name !== 'edit') await leaveEditor();
-    if (currentRoute === '/' || currentRoute === '/menu') {
-      if (name !== 'list' && name !== 'menu') state.listScroll = window.scrollY;
+    const name = parts[0] || 'home';
+    if (state.editor) {
+      const ed = state.editor;
+      const staying = ed.home ? (name === 'home' || (name === 'menu' && state.menuBase !== 'notes')) : (name === 'edit' && parts[1] === ed.id);
+      if (!staying) await leaveEditor();
     }
+    const onNotes = currentRoute === '/notes' || (currentRoute === '/menu' && state.menuBase === 'notes');
+    if (onNotes && name !== 'notes' && name !== 'menu') state.listScroll = window.scrollY;
     closeOverlays();
     currentRoute = hash;
     switch (name) {
       case 'entry': return showDetail(parts[1]);
       case 'photo': return showViewer(parts[1], parseInt(parts[2], 10) || 0);
-      case 'new': return showEditor(null);
+      case 'notes': return showList();
+      case 'new': return replace('#/');
       case 'edit': return showEditor(parts[1]);
       case 'tags': return showTags();
-      case 'menu': showList(); return showMenu();
-      default: return showList();
+      case 'menu':
+        if (state.menuBase === 'notes') showList(); else showHome();
+        return showMenu();
+      default: return showHome();
     }
   }
 
@@ -330,7 +337,7 @@
 
   function emptyState() {
     return h('div', { class: 'empty' },
-      h('h2', null, 'Your journal is empty'),
+      h('h2', null, 'No notes yet'),
       h('p', null, 'Tap + to write your first note, or bring in your old journal from Daybook.'),
       h('div', { class: 'btn-row', style: 'justify-content:center' },
         h('button', { class: 'btn primary', type: 'button', id: 'emptyImport', onclick: () => $('#importInput').click() }, 'Import from Daybook')));
@@ -362,7 +369,7 @@
   }
 
   function showList() {
-    setChrome({ title: 'Journal', search: true, menu: true, filter: true, fab: true });
+    setChrome({ title: 'Notes', back: true, search: true, menu: true, filter: true, fab: true });
     view.replaceChildren();
     if (!state.entries.length) { view.append(emptyState()); return; }
     const items = visibleEntries();
@@ -393,7 +400,7 @@
   // ---------- Detail ----------
   function showDetail(id) {
     const e = state.entries.find(x => x.id === id);
-    if (!e) { replace('#/'); return; }
+    if (!e) { replace('#/notes'); return; }
     setChrome({ title: 'Note', back: true });
     const tm = tagMap();
     const tags = (e.tags || []).map(t => tm.get(t)).filter(Boolean);
@@ -415,7 +422,7 @@
       e.title ? h('h2', { dir: C.textDir(e.title) }, e.title) : null,
       tags.length ? h('div', { class: 'chips' }, tags.map(t => h('button', {
         class: 'chip selected', type: 'button',
-        onclick: () => { state.filterTag = t.id; state.listScroll = 0; goBack('#/'); },
+        onclick: () => { state.filterTag = t.id; state.listScroll = 0; goBack('#/notes'); },
       }, t.name))) : null,
       e.text ? paras : null,
       photos.length ? photoWrap : null,
@@ -437,12 +444,12 @@
     state.entries = state.entries.filter(x => x.id !== e.id);
     (e.photos || []).forEach(revokePhoto);
     toast('Note deleted');
-    goBack('#/');
+    goBack('#/notes');
   }
 
   function showViewer(entryId, idx) {
     const e = state.entries.find(x => x.id === entryId);
-    if (!e || !(e.photos || []).length) { replace('#/'); return; }
+    if (!e || !(e.photos || []).length) { replace('#/notes'); return; }
     showDetail(entryId);
     const n = e.photos.length;
     const i = Math.max(0, Math.min(idx, n - 1));
@@ -488,7 +495,8 @@
   }
 
   function editorSnapshot(ed) {
-    return JSON.stringify([ed.fields.date.value, ed.fields.title.value, ed.fields.text.value, ed.tags, ed.photos, ed.added.length]);
+    const date = ed.home && !ed.dateTouched ? '' : ed.fields.date.value;
+    return JSON.stringify([date, ed.fields.title.value, ed.fields.text.value, ed.tags, ed.photos, ed.added.length]);
   }
   const isDirty = ed => !!ed.fields && editorSnapshot(ed) !== ed.initial;
 
@@ -497,10 +505,29 @@
     t.style.height = Math.max(t.scrollHeight + 2, window.innerHeight * 0.42) + 'px';
   }
 
-  function showEditor(id) {
+  // Start page: always a fresh note to write. A half-written note waits here while you look at other pages.
+  function showHome() {
+    setChrome({ title: 'Journal', notes: true, menu: true });
+    const c = state.composer;
+    if (c && !c.ed.saved && !c.ed.discarded) {
+      state.editor = c.ed;
+      if (!c.ed.dateTouched) c.ed.fields.date.value = C.tsToLocalInput(Date.now());
+      c.ed.refreshTags();
+      view.replaceChildren(c.form);
+      window.scrollTo(0, 0);
+      requestAnimationFrame(() => autoGrow(c.ed.fields.text));
+      return;
+    }
+    state.composer = null;
+    showEditor(null, { home: true });
+  }
+
+  function showEditor(id, opts) {
+    const home = !!(opts && opts.home);
     const existing = id ? state.entries.find(x => x.id === id) : null;
-    if (id && !existing) { replace('#/'); return; }
+    if (id && !existing) { replace('#/notes'); return; }
     const ed = {
+      home,
       routeId: id || 'new',
       id: existing ? existing.id : null,
       tags: existing ? (existing.tags || []).slice() : (state.filterTag && state.filterTag !== '__untagged' ? [state.filterTag] : []),
@@ -514,7 +541,7 @@
       saving: false,
     };
     state.editor = ed;
-    setChrome({ title: existing ? 'Edit note' : 'New note', back: true });
+    if (!home) setChrome({ title: existing ? 'Edit note' : 'New note', back: true });
 
     const date = h('input', { type: 'datetime-local', id: 'edDate', required: true, 'aria-label': 'Date and time' });
     date.value = C.tsToLocalInput(existing ? existing.ts : Date.now());
@@ -524,33 +551,26 @@
     text.value = existing ? existing.text || '' : '';
     ed.fields = { date, title, text };
 
-    // Tags
-    const selected = h('div', { class: 'chips', id: 'edTags' });
-    const tagInput = h('input', { class: 'tag-input', id: 'edTagInput', type: 'text', placeholder: 'Type a new or existing tag', dir: 'auto', autocomplete: 'off', enterkeyhint: 'done', 'aria-label': 'Tag' });
-    const suggest = h('div', { class: 'chips suggest', id: 'edTagSuggest' });
+    // Tags: tap a tag to put it on the note (tap again to take it off); "+ New tag" makes a new one.
+    const picker = h('div', { class: 'chips', id: 'edTags' });
+    const tagInput = h('input', { class: 'tag-input', id: 'edTagInput', type: 'text', placeholder: 'New tag name', dir: 'auto', autocomplete: 'off', enterkeyhint: 'done', 'aria-label': 'New tag name' });
+    const tagEntry = h('div', { class: 'tag-entry', hidden: true }, tagInput,
+      h('button', { class: 'btn', type: 'button', id: 'edTagAdd', onclick: () => addTag(tagInput.value) }, 'Add'));
     function renderTagsUI() {
-      const tm = tagMap();
-      selected.replaceChildren();
-      ed.tags.map(tid => tm.get(tid)).filter(Boolean).forEach(t => {
-        const b = h('button', {
-          class: 'chip selected', type: 'button', 'aria-label': 'Remove tag ' + t.name,
-          onclick: () => { ed.tags = ed.tags.filter(x => x !== t.id); changed(); renderTagsUI(); },
-        }, t.name);
-        b.append(h('span', { class: 'x', html: ICON.closeSmall }));
-        selected.append(b);
+      picker.replaceChildren();
+      state.tags.forEach(t => {
+        const on = ed.tags.includes(t.id);
+        picker.append(h('button', {
+          class: 'chip' + (on ? ' active' : ''), type: 'button', dir: 'auto', 'aria-pressed': String(on),
+          onclick: () => { ed.tags = on ? ed.tags.filter(x => x !== t.id) : ed.tags.concat(t.id); changed(); renderTagsUI(); },
+        }, t.name));
       });
-      if (!ed.tags.length) selected.append(h('span', { class: 'hint' }, 'No tags on this note'));
-      const q = cleanTagName(tagInput.value).toLowerCase();
-      const avail = state.tags.filter(t => !ed.tags.includes(t.id) && (!q || t.name.toLowerCase().includes(q)));
-      suggest.replaceChildren();
-      if (q && !findTag(q)) {
-        suggest.append(h('button', { class: 'chip create', type: 'button', onclick: () => addTag(tagInput.value) }, '+ Create “' + cleanTagName(tagInput.value) + '”'));
-      }
-      avail.forEach(t => suggest.append(h('button', {
-        class: 'chip', type: 'button',
-        onclick: () => { ed.tags.push(t.id); tagInput.value = ''; changed(); renderTagsUI(); },
-      }, t.name)));
+      picker.append(h('button', {
+        class: 'chip create', type: 'button', id: 'edNewTag',
+        onclick: () => { tagEntry.hidden = false; tagInput.focus(); },
+      }, '+ New tag'));
     }
+    ed.refreshTags = renderTagsUI;
     async function addTag(raw) {
       const name = cleanTagName(raw);
       if (!name) return;
@@ -558,6 +578,7 @@
         const t = await ensureTag(name);
         if (!ed.tags.includes(t.id)) ed.tags.push(t.id);
         tagInput.value = '';
+        tagEntry.hidden = true;
         changed();
         renderTagsUI();
       } catch (e) { toast('Could not add tag: ' + (e.message || e)); }
@@ -571,7 +592,6 @@
         tagInput.value = parts.pop();
         parts.forEach(p => addTag(p));
       }
-      renderTagsUI();
     });
 
     // Photos
@@ -703,6 +723,7 @@
       : h('p', { class: 'hint', style: 'margin:0' }, 'To type by voice, tap the microphone on your keyboard.');
 
     title.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); text.focus(); } });
+    date.addEventListener('input', () => { ed.dateTouched = true; });
     [date, title, text].forEach(el => el.addEventListener('input', changed));
     text.addEventListener('input', () => autoGrow(text));
     // Hebrew notes are edited right to left (direction follows the note's main language).
@@ -712,26 +733,23 @@
 
     const form = h('form', { class: 'editor', id: 'editor', novalidate: true, onsubmit: ev => { ev.preventDefault(); commitEditor(); } },
       h('div', null, h('div', { class: 'field-label' }, 'Date & time'), date),
+      h('section', null, h('div', { class: 'field-label' }, 'Tags'), picker, tagEntry),
       title,
       voiceRow,
       text,
-      h('section', null,
-        h('div', { class: 'field-label' }, 'Tags'),
-        selected,
-        h('div', { class: 'tag-entry' }, tagInput, h('button', { class: 'btn', type: 'button', id: 'edTagAdd', onclick: () => addTag(tagInput.value) }, 'Add')),
-        suggest),
       h('section', null,
         h('div', { class: 'field-label' }, 'Photos'),
         grid,
         h('button', { class: 'btn add-photo', type: 'button', id: 'edAddPhoto', onclick: () => photoInput.click() }, 'Add photos'),
         photoInput),
       h('div', { class: 'btn-row' },
-        h('button', { class: 'btn', type: 'button', id: 'edCancel', onclick: cancelEditor }, 'Cancel'),
+        h('button', { class: 'btn', type: 'button', id: 'edCancel', onclick: cancelEditor }, home ? 'Clear' : 'Cancel'),
         h('button', { class: 'btn primary', type: 'submit', id: 'edSave' }, 'Save')));
 
     ed.initial = editorSnapshot(ed);
     const draft = loadDraft(ed.routeId);
-    if (draft && (!existing || draft.at > (existing.updatedAt || 0))) {
+    const draftHasContent = draft && ((draft.title || '').trim() || (draft.text || '').trim() || (draft.tags || []).length);
+    if (draftHasContent && (!existing || draft.at > (existing.updatedAt || 0))) {
       if (draft.date) date.value = draft.date;
       title.value = draft.title || '';
       text.value = draft.text || '';
@@ -742,18 +760,19 @@
     renderTagsUI();
     renderPhotosUI();
     ed.syncDir();
+    if (home) state.composer = { ed, form };
     view.replaceChildren(form);
     window.scrollTo(0, 0);
     requestAnimationFrame(() => {
       autoGrow(text);
-      if (!existing && !draft) text.focus({ preventScroll: true });
+      if (!existing && !draftHasContent) text.focus({ preventScroll: true });
     });
   }
 
   async function saveEditor(ed) {
     await ed.pending;
     const prev = ed.id ? state.entries.find(x => x.id === ed.id) : null;
-    const ts = C.localInputToTs(ed.fields.date.value) || (prev ? prev.ts : Date.now());
+    const ts = ed.home && !ed.dateTouched ? Date.now() : (C.localInputToTs(ed.fields.date.value) || (prev ? prev.ts : Date.now()));
     const title = ed.fields.title.value.trim();
     const text = ed.fields.text.value.replace(/\s+$/, '');
     if (!title && !text.trim() && !ed.photos.length && !ed.added.length) return 'empty';
@@ -794,7 +813,8 @@
       if (res === 'empty') { ed.saving = false; toast('Write something first'); return; }
       state.editor = null;
       toast('Saved');
-      goBack('#/entry/' + res);
+      if (ed.home) { state.composer = null; showHome(); }
+      else goBack('#/entry/' + res);
     } catch (e) {
       ed.saving = false;
       toast('Could not save: ' + (e.message || e), 5000);
@@ -804,6 +824,20 @@
   async function cancelEditor() {
     const ed = state.editor;
     stopVoice();
+    if (ed && ed.home) {
+      if (isDirty(ed)) {
+        const ok = await ask({ title: 'Clear this note?', message: 'What you wrote here will be deleted.', ok: 'Clear', cancel: 'Keep it', danger: true });
+        if (!ok) return;
+      }
+      ed.discarded = true;
+      clearTimeout(ed.draftTimer);
+      ed.added.forEach(a => URL.revokeObjectURL(a.url));
+      clearDraft(ed.routeId);
+      state.editor = null;
+      state.composer = null;
+      showHome();
+      return;
+    }
     if (ed && isDirty(ed)) {
       const ok = await ask({ title: 'Discard changes?', message: 'What you changed in this note will be lost.', ok: 'Discard', cancel: 'Keep editing', danger: true });
       if (!ok) return;
@@ -824,6 +858,11 @@
     stopVoice();
     state.editor = null;
     if (!ed || ed.saved || ed.discarded) return;
+    if (ed.home) {
+      clearTimeout(ed.draftTimer);
+      if (isDirty(ed)) saveDraft(ed);
+      return;
+    }
     if (!isDirty(ed)) {
       clearTimeout(ed.draftTimer);
       clearDraft(ed.routeId);
@@ -860,7 +899,7 @@
     state.tags.forEach(t => {
       const n = counts.get(t.id) || 0;
       list.append(h('div', { class: 'tag-row' },
-        h('button', { class: 'name', type: 'button', dir: 'auto', onclick: () => { state.filterTag = t.id; state.listScroll = 0; goBack('#/'); } }, t.name),
+        h('button', { class: 'name', type: 'button', dir: 'auto', onclick: () => { state.filterTag = t.id; state.listScroll = 0; replace('#/notes'); } }, t.name),
         h('span', { class: 'count' }, plural(n, 'note')),
         iconBtn('edit', 'Rename ' + t.name, () => renameTag(t)),
         iconBtn('trash', 'Delete ' + t.name, () => deleteTag(t))));
@@ -926,7 +965,7 @@
     const nPhotos = state.entries.reduce((n, e) => n + (e.photos || []).length, 0);
     const lastBackup = await getMeta('lastBackup');
     if (location.hash !== '#/menu') return;
-    const close = () => goBack('#/');
+    const close = () => goBack(state.menuBase === 'notes' ? '#/notes' : '#/');
     const item = (icon, label, id, fn) => {
       const b = h('button', { class: 'item', type: 'button', id, html: ICON[icon] });
       b.append(h('span', null, label));
@@ -1029,8 +1068,8 @@
       state.filterTag = null;
       state.query = '';
       state.listScroll = 0;
-      if (location.hash && location.hash !== '#/' && location.hash !== '#') replace('#/');
-      else showList();
+      if (location.hash === '#/notes') showList();
+      else go('#/notes');
       const lines = [];
       if (added || !tagged) lines.push(added ? 'Added ' + plural(added, 'note') + (photos ? ' with ' + plural(photos, 'photo') : '') + '.' : 'No new notes in this file.');
       if (tagged) lines.push('Added tags to ' + plural(tagged, 'note') + ' that were already in your journal.');
@@ -1130,8 +1169,8 @@
       p.close();
       requestPersist();
       state.listScroll = 0;
-      if (location.hash && location.hash !== '#/' && location.hash !== '#') replace('#/');
-      else showList();
+      if (location.hash === '#/notes') showList();
+      else go('#/notes');
       const msg = (todo.length ? 'Restored ' + plural(todo.length, 'note') + (photos ? ' with ' + plural(photos, 'photo') : '') + '.' : 'Every note in this backup is already here.') +
         (skipped && todo.length ? '\n' + plural(skipped, 'note') + ' were already here.' : '');
       await ask({ title: 'Restore finished', message: msg, cancel: null });
@@ -1144,8 +1183,12 @@
   // ---------- Wiring ----------
   function bind() {
     $('#backBtn').addEventListener('click', () => goBack('#/'));
-    $('#menuBtn').addEventListener('click', () => { go('#/menu'); });
-    $('#fab').addEventListener('click', () => { go('#/new'); });
+    $('#notesBtn').addEventListener('click', () => go('#/notes'));
+    $('#menuBtn').addEventListener('click', () => {
+      state.menuBase = location.hash === '#/notes' ? 'notes' : 'home';
+      go('#/menu');
+    });
+    $('#fab').addEventListener('click', () => goBack('#/'));
     $('#searchBtn').addEventListener('click', () => {
       state.searchOpen = !state.searchOpen;
       $('#searchRow').hidden = !state.searchOpen;
