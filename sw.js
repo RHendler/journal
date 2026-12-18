@@ -1,5 +1,5 @@
 /* Journal - service worker: keeps the app files so the journal opens without internet. */
-const CACHE = 'journal-v3';
+const CACHE = 'journal-v4';
 const FILES = [
   './',
   './index.html',
@@ -11,6 +11,12 @@ const FILES = [
   './icon-192.png',
   './icon-512.png',
   './icon-maskable-512.png',
+  './fonts/ibm-plex-sans-400.woff2',
+  './fonts/ibm-plex-sans-600.woff2',
+  './fonts/ibm-plex-sans-700.woff2',
+  './fonts/ibm-plex-sans-hebrew-400.woff2',
+  './fonts/ibm-plex-sans-hebrew-600.woff2',
+  './fonts/ibm-plex-sans-hebrew-700.woff2',
 ];
 
 self.addEventListener('install', event => {
