@@ -501,9 +501,68 @@
   }
   const isDirty = ed => !!ed.fields && editorSnapshot(ed) !== ed.initial;
 
+  // The text box grows with the note, so the page scrolls (not the box). Re-measuring must not make the
+  // page jump, and the cursor must stay below the top bar and above the Save row and the keyboard.
   function autoGrow(t) {
+    const y = window.scrollY;
     t.style.height = 'auto';
     t.style.height = Math.max(t.scrollHeight + 2, window.innerHeight * 0.42) + 'px';
+    if (window.scrollY !== y) window.scrollTo(0, y);
+  }
+
+  const MIRROR_PROPS = ['boxSizing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth',
+    'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'borderStyle', 'fontFamily', 'fontSize', 'fontWeight',
+    'fontStyle', 'letterSpacing', 'lineHeight', 'textTransform', 'wordSpacing', 'textIndent', 'direction', 'tabSize'];
+  let caretMirror = null;
+  // Where the cursor line is on screen: lay the text up to the cursor out in a hidden copy of the box.
+  function caretLine(t) {
+    const cs = getComputedStyle(t);
+    const m = caretMirror || (caretMirror = document.createElement('div'));
+    MIRROR_PROPS.forEach(p => { m.style[p] = cs[p]; });
+    Object.assign(m.style, { position: 'absolute', visibility: 'hidden', top: '0', left: '-9999px', height: 'auto',
+      width: t.offsetWidth + 'px', whiteSpace: 'pre-wrap', overflowWrap: 'break-word' });
+    m.textContent = t.value.slice(0, t.selectionEnd);
+    const mark = document.createElement('span');
+    mark.textContent = '\u200b';
+    m.appendChild(mark);
+    document.body.appendChild(m);
+    const offset = mark.offsetTop;
+    m.remove();
+    const lineHeight = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.55;
+    const top = t.getBoundingClientRect().top + offset - t.scrollTop;
+    return { top, bottom: top + lineHeight };
+  }
+
+  function revealCaret(t) {
+    if (!t || document.activeElement !== t || !t.isConnected) return;
+    const c = caretLine(t);
+    const vv = window.visualViewport;
+    const vTop = vv ? vv.offsetTop : 0;
+    const vBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+    const bar = $('#topbar');
+    const topLimit = Math.max(vTop, bar ? bar.getBoundingClientRect().bottom : 0) + 8;
+    let bottomLimit = vBottom - 12;
+    const row = t.form && t.form.querySelector('.btn-row');
+    if (row) {
+      const rr = row.getBoundingClientRect();
+      if (rr.top < vBottom && rr.top > topLimit) bottomLimit = Math.min(bottomLimit, rr.top - 10);
+    }
+    if (bottomLimit - topLimit < c.bottom - c.top) return;
+    if (c.bottom > bottomLimit) window.scrollBy(0, Math.ceil(c.bottom - bottomLimit));
+    else if (c.top < topLimit) window.scrollBy(0, Math.floor(c.top - topLimit));
+  }
+
+  // After the browser has scrolled on its own, check once more.
+  let revealFrame = 0;
+  function scheduleReveal(t) {
+    revealCaret(t);
+    cancelAnimationFrame(revealFrame);
+    revealFrame = requestAnimationFrame(() => revealCaret(t));
+  }
+
+  function growAndReveal(t) {
+    autoGrow(t);
+    scheduleReveal(t);
   }
 
   // Start page: always a fresh note to write. A half-written note waits here while you look at other pages.
@@ -659,8 +718,9 @@
       const piece = (before && !/\s$/.test(before) ? ' ' : '') + s + (after && !/^\s/.test(after) ? ' ' : '');
       text.value = before + piece + after;
       caret = (before + piece).length;
+      if (document.activeElement === text) text.setSelectionRange(caret, caret);
       if (ed.syncDir) ed.syncDir();
-      autoGrow(text);
+      growAndReveal(text);
       changed();
     }
     function setListening(on) {
@@ -726,7 +786,8 @@
     title.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); text.focus(); } });
     date.addEventListener('input', () => { ed.dateTouched = true; });
     [date, title, text].forEach(el => el.addEventListener('input', changed));
-    text.addEventListener('input', () => autoGrow(text));
+    text.addEventListener('input', () => growAndReveal(text));
+    text.addEventListener('focus', () => scheduleReveal(text));
     // Hebrew notes are edited right to left (direction follows the note's main language).
     const syncDir = el => el.setAttribute('dir', C.textDir(el.value));
     [title, text].forEach(el => el.addEventListener('input', () => syncDir(el)));
@@ -1223,6 +1284,10 @@
     });
     window.addEventListener('pagehide', () => { if (state.editor) saveDraft(state.editor); });
     window.addEventListener('popstate', route);
+    // Moving the cursor (arrows, taps) and the keyboard opening keep the cursor line in sight too.
+    const editorText = () => (document.activeElement && document.activeElement.id === 'edText' ? document.activeElement : null);
+    document.addEventListener('selectionchange', () => { const t = editorText(); if (t) scheduleReveal(t); });
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', () => { const t = editorText(); if (t) scheduleReveal(t); });
   }
 
   async function start() {

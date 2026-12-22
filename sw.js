@@ -1,5 +1,5 @@
 /* Journal - service worker: keeps the app files so the journal opens without internet. */
-const CACHE = 'journal-v6';
+const CACHE = 'journal-v7';
 const FILES = [
   './',
   './index.html',
